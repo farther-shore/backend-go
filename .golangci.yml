@@ -1,0 +1,147 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    # Correctness
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - unused
+    - bodyclose
+    - errorlint
+    - nilerr
+    - contextcheck
+    - noctx
+    - durationcheck
+    - copyloopvar
+    - unconvert
+    - unparam
+    - wastedassign
+    # Security
+    - gosec
+    # Structure: keep functions and files small enough to read in one sitting
+    - gocyclo
+    - gocognit
+    - nestif
+    - funlen
+    - lll
+    - dupl
+    # A public package: every exported name is documented and named well
+    - revive
+    - misspell
+    - godot
+    - predeclared
+    - usestdlibvars
+    - depguard
+    - forbidigo
+  settings:
+    gocyclo:
+      min-complexity: 30
+    gocognit:
+      min-complexity: 45
+    nestif:
+      min-complexity: 6
+    funlen:
+      lines: 140
+      statements: 90
+    lll:
+      line-length: 160
+    dupl:
+      threshold: 150
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (net/http.ResponseWriter).Write
+    gosec:
+      excludes:
+        # Request ids and nonces are identifiers, not secrets.
+        - G404
+        # Fires on names such as an environment variable or a header that
+        # contain "secret" or "token"; the secret scanner covers real ones.
+        - G101
+    revive:
+      rules:
+        - name: exported
+          arguments: [disableStutteringCheck]
+        - name: package-comments
+        - name: var-naming
+        - name: error-naming
+        - name: error-strings
+        - name: receiver-naming
+        - name: indent-error-flow
+        - name: unexported-return
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: errorf
+        - name: blank-imports
+        - name: dot-imports
+        - name: unused-parameter
+    depguard:
+      rules:
+        # The core module works with the standard library alone, so installing
+        # it never pulls in a framework.
+        core:
+          list-mode: strict
+          files:
+            - "$all"
+            - "!**/gin/**"
+            - "!**/fiber/**"
+          allow:
+            - $gostd
+            - github.com/farther-shore/backend-go
+        # An adapter is built on the public API only, the same one a builder
+        # would use to support another framework.
+        adapters:
+          files:
+            - "**/gin/*.go"
+            - "**/fiber/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/farther-shore/backend-go/internal
+              desc: adapters use the SDK's public API, not its internals
+    forbidigo:
+      forbid:
+        # A library reports problems to its caller or through the logger it
+        # was given. It never prints, and never stops the process.
+        - pattern: ^fmt\.Print.*$
+        - pattern: ^print(ln)?$
+        - pattern: ^os\.Exit$
+        - pattern: ^log\.(Fatal|Panic).*$
+        - pattern: ^panic$
+          msg: return an error instead
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          [
+            funlen,
+            gocognit,
+            gocyclo,
+            dupl,
+            lll,
+            gosec,
+            noctx,
+            bodyclose,
+            errcheck,
+            forbidigo,
+            unparam,
+            contextcheck,
+            nestif,
+            usestdlibvars,
+          ]
+      - path: _test\.go
+        text: unused-parameter
+      # Internal packages are not part of the documented API.
+      - path: internal/
+        text: "exported:"
+      - path: backendtest/
+        linters: [forbidigo, gosec, noctx]
+      - path: internal/conformance/
+        linters: [funlen, gocognit, gocyclo, gosec, noctx, bodyclose, nestif]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

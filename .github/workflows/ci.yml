@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # Weekly, so a newly disclosed vulnerability or a new Go release is noticed
+  # between releases.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  core:
+    name: Core module (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Go the module supports, and the newest.
+        go: ["1.24.x", "stable"]
+    env:
+      # Use exactly the installed Go, so the oldest version is really tested.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Vet and test
+        run: go vet ./... && go test -race -count=1 ./...
+
+  adapters:
+    name: Gin and Fiber adapters
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            gin/go.sum
+            fiber/go.sum
+      - name: Vet and test
+        run: |
+          set -euo pipefail
+          for module in gin fiber; do
+            echo "::group::${module}"
+            (cd "$module" && go vet ./... && go test -race -count=1 ./...)
+            echo "::endgroup::"
+          done
+
+  lint:
+    name: Format, tidy and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            gin/go.sum
+            fiber/go.sum
+      - name: Format
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "::error::gofmt would change: ${UNFORMATTED}"
+            exit 1
+          fi
+      - name: Tidy and lint every module
+        run: |
+          set -euo pipefail
+          for module in . gin fiber; do
+            echo "::group::${module}"
+            (cd "$module" && go mod tidy -diff && go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./... && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --config "$GITHUB_WORKSPACE/.golangci.yml" ./...)
+            echo "::endgroup::"
+          done
+      - name: The core module depends on nothing
+        run: |
+          if grep -qE '^[[:space:]]*require' go.mod; then
+            echo "::error::the core module must depend only on the Go standard library"
+            exit 1
+          fi
+
+  vulnerabilities:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            gin/go.sum
+            fiber/go.sum
+      - name: Scan every module
+        run: |
+          set -euo pipefail
+          for module in . gin fiber; do
+            echo "::group::${module}"
+            (cd "$module" && go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...)
+            echo "::endgroup::"
+          done

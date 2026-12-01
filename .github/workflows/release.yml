@@ -1,0 +1,76 @@
+name: Release
+
+# A Go module is released by its tag: there is nothing to upload. This checks
+# the tagged code once more, then asks the public module proxy for the exact
+# version so it is fetched, recorded and visible on pkg.go.dev.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing release tag to check again, such as v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify and record the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      MODULE: github.com/farther-shore/backend-go
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Tag matches the module version
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version release.json)"
+          if [ "$RELEASE_TAG" != "v${VERSION}" ]; then
+            echo "::error::tag ${RELEASE_TAG} does not match version ${VERSION} in release.json"
+            exit 1
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            gin/go.sum
+            fiber/go.sum
+      - name: Vet and test every module
+        run: |
+          set -euo pipefail
+          for module in . gin fiber; do
+            echo "::group::${module}"
+            (cd "$module" && go vet ./... && go test -race -count=1 ./...)
+            echo "::endgroup::"
+          done
+      - name: Record the version with the module proxy
+        run: |
+          set -euo pipefail
+          for module in "$MODULE" "$MODULE/gin" "$MODULE/fiber"; do
+            URL="https://proxy.golang.org/${module}/@v/${RELEASE_TAG}.info"
+            for attempt in $(seq 1 20); do
+              if curl -fsS --max-time 30 "$URL"; then
+                echo
+                echo "Recorded ${module}@${RELEASE_TAG}"
+                continue 2
+              fi
+              echo "Not available yet (attempt ${attempt}); retrying"
+              sleep 15
+            done
+            echo "::error::the module proxy did not return ${module}@${RELEASE_TAG}"
+            exit 1
+          done
