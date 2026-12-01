@@ -62,6 +62,7 @@ type Platform struct {
 
 	webhookSecret          string
 	previews               []string
+	previewLabels          map[string][2]string
 	productionOnly         bool
 	productionOnlyWebhooks bool
 
@@ -87,7 +88,20 @@ type PlatformOption func(*Platform)
 // WithPreview adds a preview environment to the business, alongside
 // production. Sign a request for it with [Environment].
 func WithPreview(id string) PlatformOption {
-	return func(p *Platform) { p.previews = append(p.previews, id) }
+	return WithPreviewBranch(id, id, id)
+}
+
+// WithPreviewBranch adds a preview environment the way one created for a git
+// branch looks: an id, a slug and the branch's name, each different. Use it
+// to test code that picks a database by slug or by branch.
+func WithPreviewBranch(id, slug, branch string) PlatformOption {
+	return func(p *Platform) {
+		p.previews = append(p.previews, id)
+		if p.previewLabels == nil {
+			p.previewLabels = map[string][2]string{}
+		}
+		p.previewLabels[id] = [2]string{slug, branch}
+	}
 }
 
 // ProductionOnly makes [SecretKey] a key that serves production only, so
@@ -195,17 +209,21 @@ func (p *Platform) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func environmentLabel(id string) map[string]any {
+func (p *Platform) environmentLabel(id string) map[string]any {
 	if id == "" {
 		return map[string]any{"id": nil, "slug": "production", "name": "production", "kind": "production", "branch": nil}
 	}
-	return map[string]any{"id": id, "slug": id, "name": id, "kind": "preview", "branch": id}
+	slug, branch := id, id
+	if label, known := p.previewLabels[id]; known {
+		slug, branch = label[0], label[1]
+	}
+	return map[string]any{"id": id, "slug": slug, "name": slug, "kind": "preview", "branch": branch}
 }
 
 func (p *Platform) bootstrap() map[string]any {
-	environments := []map[string]any{environmentLabel("")}
+	environments := []map[string]any{p.environmentLabel("")}
 	for _, id := range p.previews {
-		environments = append(environments, environmentLabel(id))
+		environments = append(environments, p.environmentLabel(id))
 	}
 	scope, accepts := "all", map[string]any{"production": true, "nonProduction": "all"}
 	if p.productionOnly {
@@ -463,6 +481,7 @@ type webhook struct {
 	environment string
 	at          time.Time
 	secret      string
+	change      func(map[string]any)
 }
 
 // WebhookID sets the event id. The default is unique per call. Deliver two
@@ -483,6 +502,13 @@ func WebhookAt(t time.Time) WebhookOption { return func(w *webhook) { w.at = t }
 // to model a delivery that is not from Farther Shore.
 func WebhookSecret(secret string) WebhookOption { return func(w *webhook) { w.secret = secret } }
 
+// WebhookEnvelope changes the event's envelope before it is signed, to model
+// an event the platform would not send today: for example one that still
+// carries an environment's old slug, or one for an environment since deleted.
+func WebhookEnvelope(change func(envelope map[string]any)) WebhookOption {
+	return func(w *webhook) { w.change = change }
+}
+
 // Webhook returns a signed webhook delivery for the backend, as Farther Shore
 // would send it: a POST to [backend.WebhookPath] carrying an event of the
 // given type, such as [backend.EventSubscriptionCanceled], with data as its
@@ -497,12 +523,16 @@ func (p *Platform) Webhook(eventType string, data any, options ...WebhookOption)
 		_, _ = rand.Read(b[:])
 		w.id = "evt_" + hex.EncodeToString(b[:])
 	}
-	label := environmentLabel(w.environment)
-	body, err := json.Marshal(map[string]any{
+	label := p.environmentLabel(w.environment)
+	envelope := map[string]any{
 		"id": w.id, "type": eventType, "createdAt": w.at.UTC().Format(time.RFC3339),
 		"businessId": w.businessID, "environmentId": label["id"], "environment": label,
 		"data": data,
-	})
+	}
+	if w.change != nil {
+		w.change(envelope)
+	}
+	body, err := json.Marshal(envelope)
 	if err != nil {
 		panic("backendtest: " + err.Error())
 	}

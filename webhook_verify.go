@@ -214,6 +214,15 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 			return nil, err
 		}
 	}
+	// A live environment is matched as the platform names it now, the way a
+	// request is; the event's own label is used only once it is gone.
+	current := label
+	if isListed {
+		current = listed
+	}
+	if !servesEnvironment(c.serving, current) {
+		return refuse(http.StatusUnauthorized, "environment_mismatch")
+	}
 	var businessID string
 	if json.Unmarshal(envelope.BusinessID, &businessID) != nil || businessID != config.Business.ID {
 		return refuse(http.StatusUnauthorized, "business_mismatch")

@@ -1,6 +1,7 @@
 # Farther Shore Backend SDK for Go
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/farther-shore/backend-go.svg)](https://pkg.go.dev/github.com/farther-shore/backend-go)
+[![Build Status](https://github.com/farther-shore/backend-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/farther-shore/backend-go/actions/workflows/ci.yml?query=branch%3Amain)
 
 The official Go SDK for backends that run behind [Farther Shore](https://farthershore.com).
 
@@ -22,9 +23,12 @@ The core has no dependencies outside the Go standard library and works with
 
 ## Contents
 
+- [Requirements](#requirements)
 - [Installation](#installation)
+- [Documentation](#documentation)
 - [Quick start](#quick-start)
 - [The verified request](#the-verified-request)
+- [Environments and databases](#environments-and-databases)
 - [Reporting usage](#reporting-usage)
 - [Streaming responses](#streaming-responses)
 - [Frameworks](#frameworks)
@@ -35,13 +39,36 @@ The core has no dependencies outside the Go standard library and works with
 - [Concurrency and deployment](#concurrency-and-deployment)
 - [Versioning](#versioning)
 
+## Requirements
+
+Go 1.24 or later. Every change is tested on Go 1.24 and on the newest Go
+release.
+
 ## Installation
+
+Make sure your project uses Go modules (it has a `go.mod` file in its root),
+then add the SDK:
 
 ```sh
 go get github.com/farther-shore/backend-go
 ```
 
-Requires Go 1.24 or later.
+and import it:
+
+```go
+import backend "github.com/farther-shore/backend-go"
+```
+
+## Documentation
+
+- The [Go backend guide](https://docs.farthershore.com/backend/go) walks
+  through a service from install to deploy.
+- The [Go reference](https://pkg.go.dev/github.com/farther-shore/backend-go)
+  documents every exported name.
+- The [Go API template](https://github.com/farther-shore/api-template-go) is a
+  complete service to start from.
+
+The rest of this page covers the SDK feature by feature.
 
 ## Quick start
 
@@ -146,6 +173,185 @@ if backend.HasPermission(fs, "reports:delete") {
 
 A request with no permission set holds no permission. The SDK never treats a
 missing set as "allow everything".
+
+## Environments and databases
+
+One process with one secret key can serve production and every preview
+environment. Each verified request says which environment it was made in:
+
+| Field          | Production     | Preview                                      |
+| -------------- | -------------- | -------------------------------------------- |
+| `ID`           | `nil`          | The environment's stable id.                 |
+| `Slug`         | `"production"` | The environment's slug.                      |
+| `Name`         | `"production"` | The environment's name.                      |
+| `Kind`         | `"production"` | `"preview"`.                                 |
+| `Branch`       | `nil`          | The git branch, or `nil` when none is known. |
+| `IsProduction` | `true`         | `false`.                                     |
+
+It is set on every verified request, including one with no caller, and on
+every webhook event as `event.Environment`. It comes from the signed request,
+so it can be trusted to choose where data lives.
+
+A key that serves every environment accepts all of them. A key limited to
+production, or to particular environments, refuses a request or webhook for
+any other with `environment_mismatch`.
+
+### Serve one environment, or several
+
+A client serves every environment its secret key serves unless you limit it
+when you create it. Pass `backend.WithEnvironments` one or more of
+`backend.Production()`, `backend.Preview(name)` and `backend.AllPreviews()`:
+
+```go
+package main
+
+import (
+	"log"
+
+	backend "github.com/farther-shore/backend-go"
+)
+
+func main() {
+	// Every environment the secret key serves. This is the default.
+	everything, err := backend.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Production only.
+	production, err := backend.New(backend.WithEnvironments(backend.Production()))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// One preview, by its slug or its id.
+	preview, err := backend.New(backend.WithEnvironments(backend.Preview("pr-41")))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Every preview, and never production.
+	previews, err := backend.New(backend.WithEnvironments(backend.AllPreviews()))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	_, _, _, _ = everything, production, preview, previews
+}
+```
+
+A request or webhook for an environment outside the limit is refused with
+`environment_mismatch`, exactly as one outside the key's own scope is, and
+never reaches your handler. The limit only narrows: it cannot make a client
+serve an environment its key does not. `backend.New` returns an error for a
+limit that selects nothing, such as no selectors or a preview with no name.
+
+Leave it out when one deployment serves production and every preview. Set it
+when each environment has its own deployment, so a deployment can never
+answer for another environment even if a request is routed to it by mistake.
+
+### One database per environment
+
+Give each preview its own database or database branch, keep the connection
+strings in your host's secrets, and choose the pool per request. With
+[Supabase branches](https://supabase.com/docs/guides/deployment/branching),
+map each environment's slug to its connection string:
+
+```go
+package storage
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
+
+	backend "github.com/farther-shore/backend-go"
+)
+
+// Databases hands out one connection pool per environment.
+type Databases struct {
+	urls  map[string]string
+	mu    sync.Mutex
+	pools map[string]*sql.DB
+}
+
+// Open reads DATABASE_URLS_JSON: a JSON object from environment slug to
+// connection string, with production under "production".
+func Open() (*Databases, error) {
+	urls := map[string]string{}
+	if err := json.Unmarshal([]byte(os.Getenv("DATABASE_URLS_JSON")), &urls); err != nil {
+		return nil, fmt.Errorf("DATABASE_URLS_JSON: %w", err)
+	}
+	return &Databases{urls: urls, pools: map[string]*sql.DB{}}, nil
+}
+
+// For returns the pool for a verified environment. An environment with no
+// connection string is an error: it never falls back to another database.
+func (d *Databases) For(environment backend.Environment) (*sql.DB, error) {
+	url, ok := d.urls[environment.Slug]
+	if !ok || url == "" {
+		return nil, fmt.Errorf("database not configured: %s", environment.Slug)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if pool, ok := d.pools[environment.Slug]; ok {
+		return pool, nil
+	}
+	pool, err := sql.Open("pgx", url)
+	if err != nil {
+		return nil, err
+	}
+	pool.SetMaxOpenConns(5)
+	d.pools[environment.Slug] = pool
+	return pool, nil
+}
+```
+
+Import the `database/sql` driver for your database, such as `pgx`, alongside it, and call
+`databases.For(fs.Environment)` inside each handler and
+`databases.For(event.Environment)` inside each webhook handler.
+
+With [Neon branches](https://neon.com/docs/introduction/branching), which
+follow your git branches, look the connection string up by the verified
+branch name instead of the slug:
+
+```go
+package storage
+
+import (
+	"fmt"
+
+	backend "github.com/farther-shore/backend-go"
+)
+
+// branchKey is the key to look up in NEON_BRANCH_URLS_JSON: "production" for
+// production, and the verified git branch for a preview.
+func branchKey(environment backend.Environment) (string, error) {
+	if environment.IsProduction {
+		return "production", nil
+	}
+	if environment.Branch == nil || *environment.Branch == "" {
+		return "", fmt.Errorf("no branch known for %s", environment.Slug)
+	}
+	return *environment.Branch, nil
+}
+```
+
+Three rules keep environments apart:
+
+- Never keep a "current database" in a package variable. Choose it from the
+  environment of the request or event in hand.
+- A missing connection string is an error. Production never falls back to a
+  preview database, and a preview never falls back to production.
+- Keep filtering by `fs.Principal.OrgID` inside each database. Separate
+  environments do not replace separating customers.
+
+The SDK does not create, copy or delete databases or branches. In tests,
+`backendtest.WithPreviewBranch(id, slug, branch)` adds a preview with its own
+slug and branch, and `backendtest.Environment(id)` and
+`backendtest.WebhookEnvironment(id)` sign for it.
 
 ## Reporting usage
 
@@ -413,7 +619,8 @@ func TestCreateWidget(t *testing.T) {
 Sign as a service account with `backendtest.Service`, or with no caller by
 passing no option. `platform.Reports()` returns usage delivered after a
 response started. To test preview environments, start the platform with
-`backendtest.WithPreview("env_id")` and sign with `backendtest.Environment`.
+`backendtest.WithPreview("env_id")`, or `backendtest.WithPreviewBranch` for a
+preview with its own slug and branch, and sign with `backendtest.Environment`.
 
 ## Configuration
 
@@ -430,6 +637,7 @@ response started. To test preview environments, start the platform with
 | `WithWebhookSecrets`                              | loaded with the secret key     | Verify webhooks with explicit signing secrets.          |
 | `WithLogger`                                      | the standard logger            | Where warnings go.                                      |
 | `WithInstanceID`                                  | none                           | Names this process in the health status it reports.     |
+| `WithEnvironments`                                | every one the key serves       | Limits the client to some environments.                 |
 
 `New` makes no network call. The client loads its configuration on the first
 request and refreshes it when it goes stale. Call `fs.Ready(ctx)` at startup to

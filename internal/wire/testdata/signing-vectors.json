@@ -55,12 +55,12 @@
         "routeId": "route_chat",
         "policyVersion": "pv_7",
         "bodyHash": "159b3c5c102ab31175608055ee1d4c8164fa08e492816959716fad0560cb3cdb",
-        "contextHash": "8f4dda7ac2cd6767edb094db0a56f9166a8e93ab2cf286deec6585bd0805eaae",
+        "contextHash": "620d7508d838c36883173271393e8b1963eeb89e161df44210ddf01e9fe59535",
         "environmentId": "env_preview_a"
       },
-      "expectedCanonicalString": "method:POST\npath:/v1/chat/completions\nquery:stream=false&beta=true\nbody-hash:159b3c5c102ab31175608055ee1d4c8164fa08e492816959716fad0560cb3cdb\nrequest-id:req_0000000000000002\ntimestamp:1750000123\nbusiness-id:prod_beta\nbackend-id:be_chat\nroute-id:route_chat\npolicy-version:pv_7\ncontext-hash:8f4dda7ac2cd6767edb094db0a56f9166a8e93ab2cf286deec6585bd0805eaae\nenvironment-id:env_preview_a",
-      "expectedSignatureB64Url": "-QpEo0UieyJX9Pz4d3utBRInxLzc-bVUSp9vvOq0LRZUQAsJ7KpCe9iS3PmOxUk6nIJ2HSqYaJuP7-GFPfLQCQ",
-      "contextTokenUtf8": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImN0eC0yMDI2In0.eyJjdiI6Miwic3ViIjoibWVtXzEiLCJvcmciOiJvcmdfMSJ9.Zm9vYmFyc2lnbmF0dXJlZXhhbXBsZQ"
+      "expectedCanonicalString": "method:POST\npath:/v1/chat/completions\nquery:stream=false&beta=true\nbody-hash:159b3c5c102ab31175608055ee1d4c8164fa08e492816959716fad0560cb3cdb\nrequest-id:req_0000000000000002\ntimestamp:1750000123\nbusiness-id:prod_beta\nbackend-id:be_chat\nroute-id:route_chat\npolicy-version:pv_7\ncontext-hash:620d7508d838c36883173271393e8b1963eeb89e161df44210ddf01e9fe59535\nenvironment-id:env_preview_a",
+      "expectedSignatureB64Url": "2nl-zPZGiY8YSqndLTfogh5ufv5ga8Ov0XttPgQ_eeTAHFqQTJ4cO3WwZ-0vjEXr5SnJvVero7IUzCQI1Q0ICw",
+      "contextTokenUtf8": "fsctx.eyJjdiI6Miwic3ViIjoibWVtXzEiLCJvcmciOiJvcmdfMSJ9.v1"
     },
     {
       "name": "query-sorting-and-method-uppercase",
@@ -121,12 +121,12 @@
         "routeId": "route_search",
         "policyVersion": "pv_9",
         "bodyHash": "35dc948c8b613e71d750930f3984a4fb1c29e623c9b1c1145275508c364f9042",
-        "contextHash": "eee57b8d945eedc9ba38c2d367074dd012f6f292001ee5c740a84448656e25c2",
+        "contextHash": "d026ff5e147eaabfb1e23969cd91da979d484ca2f3cdd498210f6240a6b3b5e3",
         "environmentId": ""
       },
-      "expectedCanonicalString": "method:POST\npath:/v1/search\nquery:q=caf%C3%A9&tag=%E2%98%95\nbody-hash:35dc948c8b613e71d750930f3984a4fb1c29e623c9b1c1145275508c364f9042\nrequest-id:req_0000000000000005\ntimestamp:1750200000\nbusiness-id:prod_epsilon\nbackend-id:be_search\nroute-id:route_search\npolicy-version:pv_9\ncontext-hash:eee57b8d945eedc9ba38c2d367074dd012f6f292001ee5c740a84448656e25c2\nenvironment-id:",
-      "expectedSignatureB64Url": "6yIAbcWFh2VsSijS1_ixu5hkC_H_uL6jJuUTQhP8OaNnQ3dkrME5a70wzGmCDZGvAMTwEB-18cLHo5zmvhA7CQ",
-      "contextTokenUtf8": "eyJhbGciOiJIUzI1NiJ9.eyJjdiI6Miwic3ViIjoic3ZjXzEifQ.c2lnbmF0dXJl"
+      "expectedCanonicalString": "method:POST\npath:/v1/search\nquery:q=caf%C3%A9&tag=%E2%98%95\nbody-hash:35dc948c8b613e71d750930f3984a4fb1c29e623c9b1c1145275508c364f9042\nrequest-id:req_0000000000000005\ntimestamp:1750200000\nbusiness-id:prod_epsilon\nbackend-id:be_search\nroute-id:route_search\npolicy-version:pv_9\ncontext-hash:d026ff5e147eaabfb1e23969cd91da979d484ca2f3cdd498210f6240a6b3b5e3\nenvironment-id:",
+      "expectedSignatureB64Url": "CrmBif1bJZ38_RIdfFXBQ8EaS8tR8LYczjFtmDv4jVASPq68SFbxcXX2ikmMcCzNG-9exhurT3MPhRbKhFreAg",
+      "contextTokenUtf8": "fsctx.eyJjdiI6Miwic3ViIjoic3ZjXzEifQ.v1"
     }
   ]
 }

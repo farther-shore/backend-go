@@ -57,6 +57,7 @@ const MaxBodyBytes = wire.MaxBodyBytes
 type verifier struct {
 	environments  []EnvironmentLabel
 	accepts       environmentAccepts
+	serving       []EnvironmentSelector
 	businessID    string
 	backendIDs    map[string]bool
 	routeIDs      map[string]bool
@@ -202,6 +203,10 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	label, err := v.resolveEnvironment(environmentID, refresh)
 	if err != nil {
 		return nil, err
+	}
+	// The key serves this environment; the client may be set up for fewer.
+	if !servesEnvironment(v.serving, label) {
+		return nil, newError(CodeEnvironmentMismatch, "the request is for an environment this client is not set up to serve")
 	}
 	if err := v.checkRoute(routeID, policyVersion, refresh); err != nil {
 		return nil, err

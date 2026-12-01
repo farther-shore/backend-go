@@ -42,6 +42,9 @@ const (
 	CodePrincipalRequired Code = "principal_required"
 	// CodePermissionDenied means the caller lacks a required permission.
 	CodePermissionDenied Code = "permission_denied"
+	// CodeInvalidConfiguration is returned by [New] for an option that
+	// cannot be honoured. It is never the answer to a request.
+	CodeInvalidConfiguration Code = "invalid_configuration"
 )
 
 // Codes raised when usage passed to Report is malformed.

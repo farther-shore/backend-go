@@ -49,6 +49,10 @@ type Client struct {
 
 	webhooks     webhookConfig
 	webhookCache webhookSecretCache
+
+	// serving limits the client to some environments; empty means no limit.
+	serving   []EnvironmentSelector
+	configErr error
 }
 
 // Option configures a [Client].
@@ -98,6 +102,9 @@ func New(options ...Option) (*Client, error) {
 	}
 	for _, option := range options {
 		option(c)
+	}
+	if c.configErr != nil {
+		return nil, c.configErr
 	}
 	if c.secretKey == "" {
 		return nil, newError(CodeMissingToken, "%s is required", SecretKeyEnv)
@@ -244,6 +251,7 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 	v := &verifier{
 		environments:  config.Environments,
 		accepts:       config.accepts(),
+		serving:       c.serving,
 		businessID:    config.Business.ID,
 		backendIDs:    config.backendSet,
 		routeIDs:      config.routeSet,
