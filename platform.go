@@ -23,8 +23,6 @@ import (
 // once these are cached.
 
 const (
-	bootstrapPath = "/v1/runtime/bootstrap"
-
 	bootstrapDeadline  = 10 * time.Second
 	jwksDeadline       = 5 * time.Second
 	postStreamDeadline = 10 * time.Second
@@ -47,9 +45,9 @@ type EnvironmentLabel struct {
 	ID   *string `json:"id"`
 	Slug string  `json:"slug"`
 	Name string  `json:"name"`
-	// Kind is "production" or "preview".
-	Kind   string  `json:"kind"`
-	Branch *string `json:"branch"`
+	// Kind says whether the environment is production or a preview.
+	Kind   EnvironmentKind `json:"kind"`
+	Branch *string         `json:"branch"`
 }
 
 // Environment is the environment a verified request was made in.
@@ -67,23 +65,23 @@ type environmentAccepts struct {
 }
 
 func (a *environmentAccepts) UnmarshalJSON(data []byte) error {
-	var wire struct {
+	var accepts struct {
 		Production    bool            `json:"production"`
 		NonProduction json.RawMessage `json:"nonProduction"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := json.Unmarshal(data, &accepts); err != nil {
 		return err
 	}
-	a.Production = wire.Production
+	a.Production = accepts.Production
 	var all string
-	if json.Unmarshal(wire.NonProduction, &all) == nil {
-		if all != "all" {
+	if json.Unmarshal(accepts.NonProduction, &all) == nil {
+		if all != wire.ScopeAll {
 			return fmt.Errorf("unknown nonProduction value %q", all)
 		}
 		a.AllNonProduction = true
 		return nil
 	}
-	return json.Unmarshal(wire.NonProduction, &a.NonProduction)
+	return json.Unmarshal(accepts.NonProduction, &a.NonProduction)
 }
 
 type meteringConfig struct {
@@ -154,7 +152,7 @@ func (b *bootstrapResponse) accepts() environmentAccepts {
 	if b.Environment.Accepts != nil {
 		return *b.Environment.Accepts
 	}
-	if b.Environment.Scope == "all" {
+	if b.Environment.Scope == wire.ScopeAll {
 		return environmentAccepts{Production: true, AllNonProduction: true}
 	}
 	return environmentAccepts{}
@@ -187,7 +185,7 @@ func (b *bootstrapResponse) validate() error {
 	}
 	seen := make(map[string]bool, len(b.Environments))
 	for _, label := range b.Environments {
-		key := "production"
+		key := string(EnvironmentKindProduction)
 		if label.ID != nil {
 			if *label.ID == "" {
 				return errors.New("bootstrap response must include valid environments")
@@ -195,8 +193,8 @@ func (b *bootstrapResponse) validate() error {
 			key = "id:" + *label.ID
 		}
 		if label.Slug == "" || label.Name == "" ||
-			(label.Kind != "production" && label.Kind != "preview") ||
-			(label.Kind == "production") != (label.ID == nil) || seen[key] {
+			(label.Kind != EnvironmentKindProduction && label.Kind != EnvironmentKindPreview) ||
+			(label.Kind == EnvironmentKindProduction) != (label.ID == nil) || seen[key] {
 			return errors.New("bootstrap response must include valid environments")
 		}
 		seen[key] = true
@@ -300,7 +298,7 @@ func (c *bootstrapClient) cachedUnlessHardStale(reason string) (*bootstrapRespon
 	if snapshot := c.current.Load(); snapshot != nil && c.now().Sub(snapshot.fetchedAt) < bootstrapMaxStale {
 		return snapshot.config, nil
 	}
-	return nil, newError(CodeJWKSUnavailable,
+	return nil, newError(ErrorCodeJWKSUnavailable,
 		"bootstrap refresh failed with stale cached authorization metadata: %s", reason)
 }
 
@@ -311,48 +309,48 @@ func (c *bootstrapClient) fetch() (*bootstrapResponse, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(c.request))
 	if err != nil {
-		return nil, newError(CodeJWKSUnavailable, "bootstrap request failed: %v", err)
+		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap request failed: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.secretKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+c.secretKey)
+	req.Header.Set(wire.HeaderContentType, wire.ContentTypeJSON)
+	req.Header.Set(wire.HeaderAccept, wire.ContentTypeJSON)
 
 	res, err := c.http.Do(req)
 	if err != nil {
 		if c.hasCache() {
 			return c.cachedUnlessHardStale(err.Error())
 		}
-		return nil, newError(CodeJWKSUnavailable, "bootstrap request failed: %v", err)
+		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap request failed: %w", err)
 	}
 	defer res.Body.Close()
 	data, readErr := readBounded(res.Body)
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		code, detail := Code(""), "no error body"
+		code, detail := ErrorCode(""), "no error body"
 		if readErr == nil {
 			code, detail = platformErrorDetail(data)
 		}
 		if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-			return nil, newErrorStatus(CodeInvalidToken, res.StatusCode,
+			return nil, newError(ErrorCodeInvalidToken,
 				"%s was rejected by the platform (HTTP %d): %s", SecretKeyEnv, res.StatusCode, detail)
 		}
 		if c.hasCache() {
 			return c.cachedUnlessHardStale(fmt.Sprintf("HTTP %d: %s", res.StatusCode, detail))
 		}
 		if code == "" {
-			code = CodeJWKSUnavailable
+			code = ErrorCodeJWKSUnavailable
 		}
-		return nil, newErrorStatus(code, res.StatusCode, "bootstrap returned HTTP %d: %s", res.StatusCode, detail)
+		return nil, newError(code, "bootstrap returned HTTP %d: %s", res.StatusCode, detail)
 	}
 	if readErr != nil {
-		return nil, newError(CodeJWKSUnavailable, "bootstrap response could not be read: %v", readErr)
+		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap response could not be read: %w", readErr)
 	}
 	var body bootstrapResponse
 	if err := json.Unmarshal(data, &body); err != nil {
-		return nil, newError(CodeJWKSUnavailable, "bootstrap response is not valid JSON: %v", err)
+		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap response is not valid JSON: %w", err)
 	}
 	if err := body.validate(); err != nil {
-		return nil, newError(CodeJWKSUnavailable, "%v", err)
+		return nil, newError(ErrorCodeJWKSUnavailable, "%w", err)
 	}
 	body.routeSet = body.routeIDs()
 	body.backendSet = make(map[string]bool, len(body.BackendIDs))
@@ -373,14 +371,14 @@ func (c *bootstrapClient) fetch() (*bootstrapResponse, error) {
 	return &body, nil
 }
 
-var knownRuntimeCodes = map[Code]bool{
-	CodeMissingSignature: true, CodeMalformedSignature: true, CodeUnknownKeyID: true,
-	CodeJWKSUnavailable: true, CodeBadSignature: true, CodeBodyHashMismatch: true,
-	CodeRouteMismatch: true, CodeClockSkew: true, CodeExpiredSignature: true,
-	CodeReplayedNonce: true, CodeBodyTooLarge: true, CodeEnvironmentMismatch: true,
-	CodeEnvironmentUnknown: true, CodeMissingToken: true, CodeInvalidToken: true,
-	CodeContextUnverified: true, CodeMemberSubjectRequired: true,
-	CodeServiceSubjectRequired: true, CodeSurfaceNotAllowed: true,
+var knownRuntimeCodes = map[ErrorCode]bool{
+	ErrorCodeMissingSignature: true, ErrorCodeMalformedSignature: true, ErrorCodeUnknownKeyID: true,
+	ErrorCodeJWKSUnavailable: true, ErrorCodeBadSignature: true, ErrorCodeBodyHashMismatch: true,
+	ErrorCodeRouteMismatch: true, ErrorCodeClockSkew: true, ErrorCodeExpiredSignature: true,
+	ErrorCodeReplayedNonce: true, ErrorCodeBodyTooLarge: true, ErrorCodeEnvironmentMismatch: true,
+	ErrorCodeEnvironmentUnknown: true, ErrorCodeMissingToken: true, ErrorCodeInvalidToken: true,
+	ErrorCodeContextUnverified: true, ErrorCodeMemberSubjectRequired: true,
+	ErrorCodeServiceSubjectRequired: true, ErrorCodeSurfaceNotAllowed: true,
 }
 
 // --- the gateway's public keys (JWKS) --------------------------------------
@@ -439,7 +437,7 @@ func (c *jwksClient) getKey(kid string) (ed25519.PublicKey, error) {
 			}
 			return cached, nil
 		}
-		return nil, newError(CodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
+		return nil, newError(ErrorCodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
 	}
 	c.mu.Unlock()
 
@@ -461,11 +459,11 @@ func (c *jwksClient) getKey(kid string) (ed25519.PublicKey, error) {
 		c.negOrder = append(c.negOrder, kid)
 	}
 	c.negative[kid] = c.now()
-	return nil, newError(CodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
+	return nil, newError(ErrorCodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
 }
 
 func (c *jwksClient) hardStaleError(reason string) *Error {
-	return newError(CodeJWKSUnavailable,
+	return newError(ErrorCodeJWKSUnavailable,
 		"the gateway's key set is %ds old, past the %ds limit, and %s",
 		int(c.age().Seconds()), int(jwksHardStale.Seconds()), reason)
 }
@@ -476,7 +474,7 @@ func (c *jwksClient) fetch() error {
 	defer c.mu.Unlock()
 	if err != nil {
 		if !c.fetched {
-			return newError(CodeJWKSUnavailable, "the gateway's keys are unavailable on a cold cache: %v", err)
+			return newError(ErrorCodeJWKSUnavailable, "the gateway's keys are unavailable on a cold cache: %w", err)
 		}
 		if c.age() >= jwksHardStale {
 			return c.hardStaleError(fmt.Sprintf("the refresh failed: %v", err))
@@ -496,7 +494,7 @@ func (c *jwksClient) download() (map[string]ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set(wire.HeaderAccept, wire.ContentTypeJSON)
 	res, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -529,18 +527,18 @@ func (c *jwksClient) download() (map[string]ed25519.PublicKey, error) {
 
 // platformErrorDetail reads the platform's error body. code is set only when
 // it is one of the codes this SDK knows.
-func platformErrorDetail(data []byte) (code Code, detail string) {
+func platformErrorDetail(data []byte) (code ErrorCode, detail string) {
 	var body platformError
 	if json.Unmarshal(data, &body) != nil {
 		return "", "no error body"
 	}
 	message := strings.TrimSpace(body.Error.Message)
 	switch {
-	case body.Error.Code != "" && knownRuntimeCodes[Code(body.Error.Code)]:
+	case body.Error.Code != "" && knownRuntimeCodes[ErrorCode(body.Error.Code)]:
 		if message == "" {
 			message = body.Error.Code
 		}
-		return Code(body.Error.Code), message
+		return ErrorCode(body.Error.Code), message
 	case body.Error.Code != "":
 		if message == "" {
 			message = "request failed"

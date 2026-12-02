@@ -16,25 +16,6 @@ import (
 )
 
 const (
-	HeaderSignature     = "x-fs-signature"
-	HeaderKeyID         = "x-fs-key-id"
-	HeaderRequestID     = "x-fs-request-id"
-	HeaderTimestamp     = "x-fs-timestamp"
-	HeaderBusinessID    = "x-fs-business-id"
-	HeaderEnvironmentID = "x-fs-environment-id"
-	HeaderBackendID     = "x-fs-backend-id"
-	HeaderRouteID       = "x-fs-route-id"
-	HeaderPolicyVersion = "x-fs-policy-version"
-	HeaderBodyHash      = "x-fs-body-hash"
-	HeaderContext       = "x-fs-context"
-
-	HeaderMetering          = "x-fs-metering"
-	HeaderMeteringSignature = "x-fs-metering-sig"
-	HeaderMeteringToken     = "x-fs-metering-token"
-
-	// HeaderPrefix is the prefix of every header the platform owns.
-	HeaderPrefix = "x-fs-"
-
 	MaxBodyBytes      = 10 * 1024 * 1024
 	EmptyBodySHA256   = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	StreamingBodyHash = "STREAM"
@@ -213,13 +194,8 @@ func EncodeContext(claims map[string]any) (string, error) {
 	return contextPrefix + base64.RawURLEncoding.EncodeToString(data) + contextSuffix, nil
 }
 
-// SecretKeyKind returns "live" or "test" from a secret key's prefix, or "".
-func SecretKeyKind(key string) string {
-	switch {
-	case strings.HasPrefix(key, "fsrt_live_"):
-		return "live"
-	case strings.HasPrefix(key, "fsrt_test_"):
-		return "test"
-	}
-	return ""
+// IsSecretKey reports whether key has the prefix of a live or test secret
+// key.
+func IsSecretKey(key string) bool {
+	return strings.HasPrefix(key, SecretKeyLivePrefix) || strings.HasPrefix(key, SecretKeyTestPrefix)
 }

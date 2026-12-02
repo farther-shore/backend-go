@@ -12,6 +12,7 @@ import (
 	"github.com/farther-shore/backend-go/backendtest"
 	backendgin "github.com/farther-shore/backend-go/gin"
 	"github.com/farther-shore/backend-go/internal/conformance"
+	"github.com/farther-shore/backend-go/internal/wire"
 	"github.com/gin-gonic/gin"
 )
 
@@ -25,7 +26,7 @@ func TestConformance(t *testing.T) {
 		router.POST("/v1/echo", backendgin.Require(), probe, func(c *gin.Context) {
 			var body any
 			if err := c.ShouldBindJSON(&body); err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": string(backend.ErrorCodeInvalidJSON)})
 				return
 			}
 			fsc := backendgin.FromContext(c)
@@ -115,7 +116,7 @@ func TestWebhooksAreHandled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	platform := backendtest.NewPlatform(t)
 	handled := ""
-	fs := platform.Client(backend.WithWebhookHandler(backend.EventPaymentFailed,
+	fs := platform.Client(backend.WithWebhookHandler(backend.WebhookEventTypePaymentFailed,
 		func(_ context.Context, event *backend.WebhookEvent) error {
 			handled = event.ID
 			return nil
@@ -124,7 +125,7 @@ func TestWebhooksAreHandled(t *testing.T) {
 	router.Use(backendgin.Middleware(fs))
 
 	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, platform.Webhook(backend.EventPaymentFailed, map[string]any{"invoiceId": "in_1"}, backendtest.WebhookID("evt_gin")))
+	router.ServeHTTP(recorder, platform.Webhook(backend.WebhookEventTypePaymentFailed, map[string]any{"invoiceId": "in_1"}, backendtest.WebhookID("evt_gin")))
 	if recorder.Code != http.StatusOK || handled != "evt_gin" || !strings.Contains(recorder.Body.String(), `"handled"`) {
 		t.Errorf("got %d %s, handled %q", recorder.Code, recorder.Body, handled)
 	}
@@ -171,7 +172,7 @@ func TestLateReportNeverLandsOnAnotherRequestsResponse(t *testing.T) {
 	<-reported
 
 	for name := range second.Header() {
-		if strings.HasPrefix(strings.ToLower(name), "x-fs-metering") {
+		if strings.HasPrefix(strings.ToLower(name), wire.HeaderMetering) {
 			t.Errorf("another request's usage and secret key were written onto this response (%s)", name)
 		}
 	}
@@ -208,7 +209,7 @@ func TestPanickingHandlerStillClosesTheResponse(t *testing.T) {
 	}
 	after := send("/v1/after")
 	for name := range after.Header() {
-		if strings.HasPrefix(strings.ToLower(name), "x-fs-metering") {
+		if strings.HasPrefix(strings.ToLower(name), wire.HeaderMetering) {
 			t.Errorf("usage from the panicked request was written onto a later response (%s)", name)
 		}
 	}

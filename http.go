@@ -14,10 +14,6 @@ import (
 	"github.com/farther-shore/backend-go/internal/wire"
 )
 
-// WebhookPath is where the platform delivers webhooks. The middleware
-// answers it itself, so it never reaches your handlers.
-const WebhookPath = "/_fs/webhooks"
-
 // Middleware verifies every request before it reaches next. A request that
 // fails is answered with the error's status and the JSON body
 // {"error": "<code>"}; next is not called.
@@ -57,10 +53,10 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 
 // HandlerFunc is an HTTP handler that receives the verified caller and may
 // return an error. See [Client.Handler].
-type HandlerFunc func(fs *Context, w http.ResponseWriter, r *http.Request) error
+type HandlerFunc func(fsc *Context, w http.ResponseWriter, r *http.Request) error
 
 // Handler wraps a handler so it runs only for a verified request that
-// carries a caller. fs.Principal is never nil inside it. Pass
+// carries a caller. fsc.Principal is never nil inside it. Pass
 // [WithPermission] to also require a permission.
 //
 // An error the handler returns is written with [WriteError], so returning
@@ -82,8 +78,9 @@ func (c *Client) Handler(handler HandlerFunc, options ...RequireOption) http.Han
 }
 
 // WriteError writes err as a JSON error response. An [*Error] is written
-// with its status and code, a malformed-body error from [DecodeJSON] as 400,
-// and anything else as 500 internal_error without exposing its message.
+// with its status and code, a malformed-body error from [DecodeJSON] as 400
+// invalid_json, and anything else, including an [*Error] whose code is never
+// an HTTP answer, as 500 internal_error without exposing its message.
 //
 // It writes nothing when the response has already started.
 func WriteError(w http.ResponseWriter, err error) {
@@ -92,7 +89,7 @@ func WriteError(w http.ResponseWriter, err error) {
 		return
 	}
 	data, _ := json.Marshal(body)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set(wire.HeaderContentType, wire.ContentTypeJSONUTF8)
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }
@@ -106,20 +103,25 @@ func ErrorResponse(err error) (status int, body map[string]string) {
 
 func errorResponse(err error) (int, map[string]string) {
 	var refused *Error
-	if errors.As(err, &refused) {
+	if errors.As(err, &refused) && refused.Status != 0 {
 		body := make(map[string]string, len(refused.Details)+1)
 		for key, value := range refused.Details {
 			body[key] = value
 		}
-		body["error"] = string(refused.Code)
+		body[wire.FieldError] = string(refused.Code)
 		return refused.Status, body
 	}
 	var syntax *json.SyntaxError
 	var mismatch *json.UnmarshalTypeError
 	if errors.As(err, &syntax) || errors.As(err, &mismatch) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return http.StatusBadRequest, map[string]string{"error": "invalid_json"}
+		return codeResponse(ErrorCodeInvalidJSON)
 	}
-	return http.StatusInternalServerError, map[string]string{"error": "internal_error"}
+	return codeResponse(ErrorCodeInternalError)
+}
+
+func codeResponse(code ErrorCode) (int, map[string]string) {
+	status, _ := StatusForCode(code)
+	return status, map[string]string{wire.FieldError: string(code)}
 }
 
 // DecodeJSON decodes the request body into v. Return its error from a
@@ -167,7 +169,7 @@ func (c *Client) VerifyHTTP(r *http.Request, response ResponseHeaders) (*Context
 		return nil, err
 	}
 	{
-		if BodyHashExempt(r.Header.Get("Content-Type")) {
+		if BodyHashExempt(r.Header.Get(wire.HeaderContentType)) {
 			request.BodyExempt = true
 		} else {
 			body, err := ReadBody(r.Body, r.ContentLength)
@@ -183,18 +185,26 @@ func (c *Client) VerifyHTTP(r *http.Request, response ResponseHeaders) (*Context
 		return nil, err
 	}
 	for name := range r.Header {
-		if strings.HasPrefix(strings.ToLower(name), wire.HeaderPrefix) {
+		if IsPlatformHeader(name) {
 			delete(r.Header, name)
 		}
 	}
 	return verified, nil
 }
 
+// IsPlatformHeader reports whether a header belongs to the platform, which
+// is every header whose name starts with x-fs-, in any case. The middleware
+// removes these from a request once it has verified, so the verified
+// [Context] is the only source of identity; an adapter does the same.
+func IsPlatformHeader(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), wire.HeaderPrefix)
+}
+
 // ReadBody reads a request body for verification, stopping at
 // [MaxBodyBytes]. A larger body returns a body_too_large [*Error] without
 // being buffered. Pass the declared content length, or -1 when unknown.
 func ReadBody(body io.Reader, contentLength int64) ([]byte, error) {
-	tooLarge := newError(CodeBodyTooLarge, "request body exceeds the %d-byte limit", MaxBodyBytes)
+	tooLarge := newError(ErrorCodeBodyTooLarge, "request body exceeds the %d-byte limit", MaxBodyBytes)
 	if contentLength > MaxBodyBytes {
 		return nil, tooLarge
 	}
@@ -203,7 +213,7 @@ func ReadBody(body io.Reader, contentLength int64) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(body, MaxBodyBytes+1))
 	if err != nil {
-		return nil, newErrorStatus(CodeBodyHashMismatch, http.StatusBadRequest, "request body could not be read: %v", err)
+		return nil, newError(ErrorCodeBodyHashMismatch, "request body could not be read: %w", err)
 	}
 	if len(data) > MaxBodyBytes {
 		return nil, tooLarge
@@ -213,7 +223,7 @@ func ReadBody(body io.Reader, contentLength int64) ([]byte, error) {
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	data, _ := json.Marshal(body)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set(wire.HeaderContentType, wire.ContentTypeJSONUTF8)
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }

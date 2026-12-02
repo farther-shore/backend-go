@@ -6,11 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/farther-shore/backend-go/internal/wire"
 )
 
 type webhookDelivery struct {
@@ -18,29 +19,35 @@ type webhookDelivery struct {
 	signedAt time.Time
 }
 
+// webhookEnvironmentRefresh prefixes the refresh-limiter key of a webhook
+// for an environment this client does not know yet.
+const webhookEnvironmentRefresh = "webhook-environment:"
+
 var webhookTimestampPattern = regexp.MustCompile(`^\d{1,12}$`)
 
 // verifyWebhookSignature checks the delivery's signature against each
-// secret. It returns a failure reason, or "" when one matches.
-func verifyWebhookSignature(header func(string) string, body []byte, secrets []webhookSecret, now time.Time) (webhookDelivery, string) {
-	id := header(webhookIDHeader)
-	timestampRaw := header(webhookTimestampHeader)
-	signatures := header(webhookSignatureHeader)
+// secret. ok is true when one matches; otherwise failure says why not.
+func verifyWebhookSignature(
+	header func(string) string, body []byte, secrets []webhookSecret, now time.Time,
+) (delivery webhookDelivery, failure WebhookVerificationReason, ok bool) {
+	id := header(wire.HeaderWebhookID)
+	timestampRaw := header(wire.HeaderWebhookTimestamp)
+	signatures := header(wire.HeaderWebhookSignature)
 	if id == "" || timestampRaw == "" || signatures == "" {
-		return webhookDelivery{}, "missing_headers"
+		return webhookDelivery{}, WebhookVerificationReasonMissingHeaders, false
 	}
 	if !webhookTimestampPattern.MatchString(timestampRaw) {
-		return webhookDelivery{}, "invalid_timestamp"
+		return webhookDelivery{}, WebhookVerificationReasonInvalidTimestamp, false
 	}
 	timestamp, _ := strconv.ParseInt(timestampRaw, 10, 64)
 	if delta := now.Unix() - timestamp; delta > webhookTolerance || delta < -webhookTolerance {
-		return webhookDelivery{}, "timestamp_out_of_tolerance"
+		return webhookDelivery{}, WebhookVerificationReasonTimestampOutOfTolerance, false
 	}
 
 	var presented [][]byte
-	for _, entry := range strings.Split(signatures, " ") {
-		version, mac, found := strings.Cut(entry, ",")
-		if !found || version != "v1" {
+	for _, entry := range strings.Split(signatures, wire.SignatureListSeparator) {
+		version, mac, found := strings.Cut(entry, wire.WebhookSignatureSeparator)
+		if !found || version != wire.WebhookSignatureVersion {
 			continue
 		}
 		if decoded, ok := decodeLenientBase64(mac); ok {
@@ -63,21 +70,21 @@ func verifyWebhookSignature(header func(string) string, body []byte, secrets []w
 		expected := mac.Sum(nil)
 		for _, candidate := range presented {
 			if hmac.Equal(candidate, expected) {
-				return webhookDelivery{id: id, signedAt: time.Unix(timestamp, 0).UTC()}, ""
+				return webhookDelivery{id: id, signedAt: time.Unix(timestamp, 0).UTC()}, "", true
 			}
 		}
 	}
-	return webhookDelivery{}, "no_matching_signature"
+	return webhookDelivery{}, WebhookVerificationReasonNoMatchingSignature, false
 }
 
 // webhookSecretKey returns the signing key a secret stands for.
 func webhookSecretKey(secret string) ([]byte, bool) {
 	var key []byte
 	switch {
-	case strings.HasPrefix(secret, "fswh_"):
-		key, _ = decodeLenientBase64(strings.TrimPrefix(secret, "fswh_"))
-	case strings.HasPrefix(secret, "whsec_"):
-		key, _ = decodeLenientBase64(strings.TrimPrefix(secret, "whsec_"))
+	case strings.HasPrefix(secret, wire.WebhookSecretPrefix):
+		key, _ = decodeLenientBase64(strings.TrimPrefix(secret, wire.WebhookSecretPrefix))
+	case strings.HasPrefix(secret, wire.StandardWebhookSecretPrefix):
+		key, _ = decodeLenientBase64(strings.TrimPrefix(secret, wire.StandardWebhookSecretPrefix))
 	default:
 		key = []byte(secret)
 	}
@@ -132,22 +139,26 @@ func environmentLabelOf(raw json.RawMessage, environmentID *string) (Environment
 	if json.Unmarshal(raw, &fields) != nil || len(fields) != 5 {
 		return EnvironmentLabel{}, false
 	}
-	id, okID := nullableString(fields["id"])
-	slug, okSlug := nullableString(fields["slug"])
-	name, okName := nullableString(fields["name"])
-	kind, okKind := nullableString(fields["kind"])
-	branch, okBranch := nullableString(fields["branch"])
+	id, okID := nullableString(fields[wire.LabelID])
+	slug, okSlug := nullableString(fields[wire.LabelSlug])
+	name, okName := nullableString(fields[wire.LabelName])
+	kind, okKind := nullableString(fields[wire.LabelKind])
+	branch, okBranch := nullableString(fields[wire.LabelBranch])
 	if !okID || !okSlug || !okName || !okKind || !okBranch ||
-		slug == nil || *slug == "" || name == nil || *name == "" || kind == nil ||
-		(*kind != "production" && *kind != "preview") ||
-		!sameID(id, environmentID) || (*kind == "production") != (id == nil) {
+		slug == nil || *slug == "" || name == nil || *name == "" || kind == nil {
 		return EnvironmentLabel{}, false
 	}
-	return EnvironmentLabel{ID: id, Slug: *slug, Name: *name, Kind: *kind, Branch: branch}, true
+	environmentKind := EnvironmentKind(*kind)
+	if (environmentKind != EnvironmentKindProduction && environmentKind != EnvironmentKindPreview) ||
+		!sameID(id, environmentID) || (environmentKind == EnvironmentKindProduction) != (id == nil) {
+		return EnvironmentLabel{}, false
+	}
+	return EnvironmentLabel{ID: id, Slug: *slug, Name: *name, Kind: environmentKind, Branch: branch}, true
 }
 
-func scopeCoversKind(scope, kind string) bool {
-	return scope == "all" || scope == "kind:"+kind || (scope == "non-production" && kind != "production")
+func scopeCoversKind(scope string, kind EnvironmentKind) bool {
+	return scope == wire.ScopeAll || scope == wire.ScopeKindPrefix+string(kind) ||
+		(scope == wire.ScopeNonProduction && kind != EnvironmentKindProduction)
 }
 
 // checkWebhookEnvelope refuses a correctly signed delivery that is for
@@ -159,17 +170,17 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 		// Not this check's concern: dispatch refuses a body that is not JSON.
 		return nil, nil //nolint:nilerr // see above
 	}
-	refuse := func(status int, code string) (*WebhookResponse, error) {
-		response := webhookError(status, code)
+	refuse := func(code ErrorCode) (*WebhookResponse, error) {
+		response := webhookError(code)
 		return &response, nil
 	}
 	environmentID, ok := nullableString(envelope.EnvironmentID)
 	if !ok {
-		return refuse(http.StatusBadRequest, "invalid_envelope")
+		return refuse(ErrorCodeInvalidEnvelope)
 	}
 	label, ok := environmentLabelOf(envelope.Environment, environmentID)
 	if !ok {
-		return refuse(http.StatusBadRequest, "invalid_envelope")
+		return refuse(ErrorCodeInvalidEnvelope)
 	}
 
 	config, err := c.bootstrap.get()
@@ -177,9 +188,9 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 		return nil, err
 	}
 	if _, listed := findEnvironment(config.Environments, environmentID); !listed {
-		key := "webhook-environment:production"
+		key := webhookEnvironmentRefresh + string(EnvironmentKindProduction)
 		if environmentID != nil {
-			key = "webhook-environment:" + *environmentID
+			key = webhookEnvironmentRefresh + *environmentID
 		}
 		if c.limiter.tryAcquire(key) {
 			if config, err = c.bootstrap.refresh(); err != nil {
@@ -191,7 +202,7 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 	listed, isListed := findEnvironment(config.Environments, environmentID)
 	mismatch := environmentLabelConflicts(config.Environments, label, listed, isListed)
 	if mismatch {
-		return refuse(http.StatusUnauthorized, "environment_mismatch")
+		return refuse(ErrorCodeEnvironmentMismatch)
 	}
 
 	// An environment that no longer exists is still accepted when the key's
@@ -206,7 +217,7 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 			covered = covered || (historical && scopeCoversKind(secret.Scope, label.Kind))
 		}
 		if !covered {
-			return refuse(http.StatusUnauthorized, "environment_mismatch")
+			return refuse(ErrorCodeEnvironmentMismatch)
 		}
 	}
 	if !historical || !scopeCoversKind(config.Environment.Scope, label.Kind) {
@@ -221,11 +232,11 @@ func (c *Client) checkWebhookEnvelope(body []byte, matching []webhookSecret, exp
 		current = listed
 	}
 	if !servesEnvironment(c.serving, current) {
-		return refuse(http.StatusUnauthorized, "environment_mismatch")
+		return refuse(ErrorCodeEnvironmentMismatch)
 	}
 	var businessID string
 	if json.Unmarshal(envelope.BusinessID, &businessID) != nil || businessID != config.Business.ID {
-		return refuse(http.StatusUnauthorized, "business_mismatch")
+		return refuse(ErrorCodeBusinessMismatch)
 	}
 	return nil, nil
 }

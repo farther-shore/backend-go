@@ -11,8 +11,9 @@ import (
 // NonceStore remembers accepted request ids so a replayed request is refused.
 //
 // The default store is in memory, so replay protection covers one process. To
-// cover several replicas, pass a shared store (for example one backed by
-// Redis SET NX with an expiry) through [WithNonceStore].
+// cover several replicas, pass a shared store through [WithNonceStore], such
+// as one backed by an atomic set-if-absent with an expiry of
+// [NonceRetention].
 type NonceStore interface {
 	// CheckAndRemember reports whether id was already seen within the replay
 	// window, and remembers it if not. An error refuses the request: a store
@@ -20,13 +21,17 @@ type NonceStore interface {
 	CheckAndRemember(ctx context.Context, id string) (seen bool, err error)
 }
 
+// NonceRetention is how long a [NonceStore] must remember an accepted
+// request id: 605 seconds, two replay windows plus the clock-skew allowance.
+// An id is first accepted anywhere inside the signature's window, and the
+// signature stays valid until the far edge of it. A store that forgets an id
+// sooner lets a captured request be replayed once more just before its
+// signature expires.
+const NonceRetention = (2*wire.ReplayWindowSeconds + wire.ClockSkewSeconds) * time.Second
+
 const (
 	defaultNonceMaxEntries = 250_000
-	// An id is first accepted anywhere inside the signature's window, and the
-	// signature stays valid until the far edge of it, so the id is kept for
-	// two windows plus the skew allowance. Keeping it for one would let a
-	// request be replayed once more just before its signature expires.
-	defaultNonceTTL = (2*wire.ReplayWindowSeconds + wire.ClockSkewSeconds) * time.Second
+	defaultNonceTTL        = NonceRetention
 )
 
 // MemoryNonceStore is the default, in-process [NonceStore]. It is safe for

@@ -1,53 +1,93 @@
 package backend_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
 
 	backend "github.com/farther-shore/backend-go"
+	"github.com/farther-shore/backend-go/backendtest"
 )
 
+// The README's examples are written here first, so the compiler checks them.
+
+// The quick start: a complete server.
 func Example() {
-	fs, err := backend.New() // reads FS_SECRET_KEY
+	fs, err := backend.New() // reads the secret key from FS_SECRET_KEY
 	if err != nil {
 		log.Fatal(err)
 	}
-
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/widgets", fs.Handler(func(fs *backend.Context, w http.ResponseWriter, r *http.Request) error {
-		var input struct {
-			Name string `json:"name"`
-		}
-		if err := backend.DecodeJSON(r, &input); err != nil {
-			return err
-		}
-		usage := backend.Usage{Meter: "widgets", Values: map[string]int64{"created": 1}}
-		if _, err := fs.Report(r.Context(), usage); err != nil {
-			return err
-		}
-		return json.NewEncoder(w).Encode(map[string]string{"org": fs.Principal.OrgID})
-	}, backend.WithPermission("widgets:write")))
+	mux.Handle("POST /v1/widgets", fs.Handler(createWidget, backend.WithPermission("widgets:write")))
+	server := &http.Server{Addr: ":3000", Handler: fs.Middleware(mux), ReadHeaderTimeout: 10 * time.Second}
+	log.Fatal(server.ListenAndServe())
+}
 
-	log.Fatal(http.ListenAndServe(":3000", fs.Middleware(mux)))
+func createWidget(fsc *backend.Context, w http.ResponseWriter, r *http.Request) error {
+	usage := backend.Usage{Meter: "widgets", Values: map[string]int64{"created": 1}}
+	if _, err := fsc.Report(r.Context(), usage); err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(map[string]string{"org": fsc.Principal.OrgID})
 }
 
 func ExampleFromContext() {
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		fs, err := backend.RequirePrincipal(backend.FromContext(r.Context()))
+		fsc, err := backend.RequirePrincipal(backend.FromContext(r.Context()))
 		if err != nil {
-			backend.WriteError(w, err)
+			backend.WriteError(w, err) // 401 {"error":"principal_required"}
 			return
 		}
-		fmt.Fprintf(w, "hello, %s", fs.Principal.OrgID)
+		fmt.Fprintf(w, "hello, %s", fsc.Principal.OrgID)
 	}
 	_ = handler
 }
 
+func ExampleRequirePermission() {
+	export := func(fsc *backend.Context, w http.ResponseWriter, _ *http.Request) error {
+		if err := backend.RequirePermission(fsc, "reports:export"); err != nil {
+			return err // 403 {"error":"permission_denied"}
+		}
+		canDelete := backend.HasPermission(fsc, "reports:delete")
+		kind, _ := fsc.CredentialKind()
+		return json.NewEncoder(w).Encode(map[string]any{
+			"canDelete": canDelete,
+			"signedIn":  kind == backend.CredentialKindPortalSession,
+		})
+	}
+	_ = export
+}
+
+func ExampleContext_Report() {
+	complete := func(fsc *backend.Context, _ http.ResponseWriter, r *http.Request) error {
+		result, err := fsc.Report(r.Context(), backend.Usage{
+			Meter:  "model_usage",
+			Values: map[string]int64{"input_tokens": 1200, "output_tokens": 350},
+			Dims:   map[string]string{"model": "fast"},
+		})
+		if err != nil {
+			return err
+		}
+		if result.Transport == backend.TransportPostStream {
+			slog.InfoContext(r.Context(), "usage delivered after the response started")
+		}
+		return nil
+	}
+	_ = complete
+}
+
 func ExampleContext_MeterStream() {
-	stream := func(fs *backend.Context, w http.ResponseWriter, _ *http.Request) error {
-		meter := fs.MeterStream()
+	stream := func(fsc *backend.Context, w http.ResponseWriter, _ *http.Request) error {
+		meter := fsc.MeterStream()
 		for _, token := range []string{"Hello", ", ", "world"} {
 			err := meter.Add(backend.Usage{Meter: "model_usage", Values: map[string]int64{"output_tokens": 1}})
 			if err != nil {
@@ -60,6 +100,112 @@ func ExampleContext_MeterStream() {
 		return nil
 	}
 	_ = stream
+}
+
+func ExampleUsage_unitsConsumed() {
+	charge := func(fsc *backend.Context, _ http.ResponseWriter, r *http.Request) error {
+		_, err := fsc.Report(r.Context(), backend.Usage{UnitsConsumed: map[string]string{"credits": "7.5"}})
+		return err
+	}
+	_ = charge
+}
+
+func ExampleWithWebhookHandler() {
+	revokeAccess := func(context.Context, string) error { return nil }
+	fs, err := backend.New(
+		backend.WithWebhookHandler(backend.WebhookEventTypeSubscriptionCanceled,
+			func(ctx context.Context, event *backend.WebhookEvent) error {
+				var data backend.SubscriptionData
+				if err := event.Decode(&data); err != nil {
+					return err
+				}
+				return revokeAccess(ctx, data.SubscriptionID)
+			}),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = fs
+}
+
+func ExampleError() {
+	handle := func(err error) {
+		if errors.Is(err, &backend.Error{Code: backend.ErrorCodePermissionDenied}) {
+			fmt.Println("the caller lacks a permission")
+			return
+		}
+		var refused *backend.Error
+		if errors.As(err, &refused) {
+			fmt.Println(refused.Code, refused.Status)
+		}
+	}
+	handle(backend.RequirePermission(nil, "reports:export"))
+	_, err := backend.RequirePrincipal(nil)
+	handle(err)
+	// Output:
+	// the caller lacks a permission
+	// context_unverified 401
+}
+
+func ExampleWithLogger() {
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	fs, err := backend.New(backend.WithLogger(logger))
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = fs
+}
+
+func ExampleWithEnvironments() {
+	// Production only. Without the option, the client serves every
+	// environment its secret key serves.
+	fs, err := backend.New(backend.WithEnvironments(backend.Production()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = fs
+}
+
+// sharedNonces is a NonceStore backed by storage every replica shares.
+// setIfAbsent stands in for that storage's atomic set-if-absent.
+type sharedNonces struct {
+	setIfAbsent func(ctx context.Context, key string, ttl time.Duration) (bool, error)
+}
+
+func (s sharedNonces) CheckAndRemember(ctx context.Context, id string) (bool, error) {
+	stored, err := s.setIfAbsent(ctx, "fs:nonce:"+id, backend.NonceRetention)
+	return !stored, err
+}
+
+func ExampleWithNonceStore() {
+	var store sharedNonces // set setIfAbsent to your store's atomic set-if-absent
+	fs, err := backend.New(backend.WithNonceStore(store))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(fs.ReplayProtection())
+}
+
+// TestCreateWidget is the README's testing example, run as a test.
+func TestCreateWidget(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/widgets", fs.Handler(createWidget, backend.WithPermission("widgets:write")))
+	router := fs.Middleware(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/widgets", strings.NewReader(`{"name":"a"}`))
+	platform.Sign(req, backendtest.Member("org_1", "mem_1", "widgets:write"))
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	usage, _ := backendtest.HeaderUsage(recorder.Header())
+	if usage["widgets"]["created"] != 1 {
+		t.Errorf("usage = %v", usage)
+	}
 }
 
 func ExamplePermissionSatisfies() {

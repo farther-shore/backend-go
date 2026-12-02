@@ -5,8 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -19,24 +20,35 @@ import (
 )
 
 const (
-	apiURLEnv     = "FS_CORE_URL"
-	defaultAPIURL = "https://core.farthershore.com"
-	healthPath    = "/v1/runtime/health"
-
 	// finishDeadline bounds usage delivered after a handler has returned.
 	finishDeadline = time.Minute
+)
+
+// Keys of the attributes the client logs with.
+const (
+	logKeyRequestID = "request_id"
+	logKeyRouteID   = "route_id"
+	logKeyWebhookID = "webhook_id"
+	logKeyEventType = "event_type"
+	logKeyError     = "error"
 )
 
 // Client verifies requests and reports usage for one backend. Create one
 // with [New] and share it: it is safe for concurrent use.
 type Client struct {
-	secretKey  string
-	apiURL     string
-	instanceID string
-	http       *http.Client
-	nonces     NonceStore
-	logf       func(format string, args ...any)
-	now        func() time.Time
+	secretKey string
+	// secretKeySet records that [WithSecretKey] was given, so an explicitly
+	// empty key is refused instead of replaced by the environment's.
+	secretKeySet bool
+	apiURL       string
+	instanceID   string
+	http         *http.Client
+	nonces       NonceStore
+	// sharedNonces records that the nonce store was passed in, so it is the
+	// one every replica shares.
+	sharedNonces bool
+	logger       *slog.Logger
+	now          func() time.Time
 
 	bootstrap *bootstrapClient
 	limiter   *refreshLimiter
@@ -58,12 +70,17 @@ type Client struct {
 // Option configures a [Client].
 type Option func(*Client)
 
-// WithSecretKey sets the secret key. The default is the FS_SECRET_KEY
-// environment variable.
-func WithSecretKey(key string) Option { return func(c *Client) { c.secretKey = key } }
+// WithSecretKey sets the secret key. Without it, [New] reads the
+// [SecretKeyEnv] environment variable.
+func WithSecretKey(key string) Option {
+	return func(c *Client) {
+		c.secretKey = key
+		c.secretKeySet = true
+	}
+}
 
 // WithAPIURL sets the Farther Shore API base URL. The default is the
-// FS_CORE_URL environment variable, then the production API.
+// production API. It is read from code only, never from the environment.
 func WithAPIURL(url string) Option { return func(c *Client) { c.apiURL = url } }
 
 // WithHTTPClient sets the HTTP client used to call the Farther Shore API.
@@ -73,29 +90,39 @@ func WithHTTPClient(client *http.Client) Option { return func(c *Client) { c.htt
 // WithNonceStore sets where accepted request ids are remembered. The default
 // is in memory, which protects a single process from replays. Use a shared
 // store when running several replicas.
-func WithNonceStore(store NonceStore) Option { return func(c *Client) { c.nonces = store } }
+func WithNonceStore(store NonceStore) Option {
+	return func(c *Client) { c.nonces, c.sharedNonces = store, store != nil }
+}
 
-// WithLogger sets where the client writes warnings, such as a signed request
-// for a route this backend does not serve. The default is the standard
-// logger.
-func WithLogger(logf func(format string, args ...any)) Option {
-	return func(c *Client) { c.logf = logf }
+// WithLogger sets the logger the client writes to: warnings, such as a signed
+// request for a route this backend does not serve, and errors, such as usage
+// that could not be delivered or a webhook handler that failed. The default
+// is [slog.Default]. Pass slog.New(slog.DiscardHandler) to discard them.
+func WithLogger(logger *slog.Logger) Option {
+	return func(c *Client) {
+		if logger == nil {
+			c.configErr = newError(ErrorCodeInvalidConfiguration,
+				"WithLogger needs a logger; pass slog.New(slog.DiscardHandler) to discard the client's logs")
+			return
+		}
+		c.logger = logger
+	}
 }
 
 // WithInstanceID names this process in the health status it reports.
 func WithInstanceID(id string) Option { return func(c *Client) { c.instanceID = id } }
 
-// New returns a client. With no options it reads the secret key from the
-// FS_SECRET_KEY environment variable.
+// New returns a client. Every option is set in code. The one value read from
+// the environment is the secret key, from [SecretKeyEnv], and only when
+// [WithSecretKey] is not given.
 //
 // New makes no network call. The client loads its configuration on the first
 // request; call [Client.Ready] at startup to load it eagerly and fail fast.
 func New(options ...Option) (*Client, error) {
 	c := &Client{
-		secretKey:   os.Getenv(SecretKeyEnv),
-		apiURL:      os.Getenv(apiURLEnv),
+		apiURL:      wire.DefaultAPIURL,
 		http:        http.DefaultClient,
-		logf:        defaultLogf,
+		logger:      slog.Default(),
 		now:         time.Now,
 		limiter:     newRefreshLimiter(),
 		retryDelays: []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond},
@@ -106,27 +133,31 @@ func New(options ...Option) (*Client, error) {
 	if c.configErr != nil {
 		return nil, c.configErr
 	}
-	if c.secretKey == "" {
-		return nil, newError(CodeMissingToken, "%s is required", SecretKeyEnv)
+	if !c.secretKeySet {
+		c.secretKey = os.Getenv(SecretKeyEnv)
 	}
-	if wire.SecretKeyKind(c.secretKey) == "" {
-		return nil, newError(CodeInvalidToken, "%s must start with fsrt_live_ or fsrt_test_", SecretKeyEnv)
+	if c.secretKey == "" {
+		return nil, newError(ErrorCodeMissingToken, "%s is required", SecretKeyEnv)
+	}
+	if !wire.IsSecretKey(c.secretKey) {
+		return nil, newError(ErrorCodeInvalidToken, "%s must start with %s or %s",
+			SecretKeyEnv, wire.SecretKeyLivePrefix, wire.SecretKeyTestPrefix)
 	}
 	if c.apiURL == "" {
-		c.apiURL = defaultAPIURL
+		c.apiURL = wire.DefaultAPIURL
 	}
 	c.apiURL = strings.TrimRight(c.apiURL, "/")
 	if c.nonces == nil {
 		c.nonces = NewMemoryNonceStore()
 	}
-	request := map[string]string{"sdkVersion": Version, "sdkLanguage": "go"}
+	request := map[string]string{wire.FieldSDKVersion: Version, wire.FieldSDKLanguage: wire.SDKLanguage}
 	if c.instanceID != "" {
-		request["instanceId"] = c.instanceID
+		request[wire.FieldInstanceID] = c.instanceID
 	}
 	body, _ := json.Marshal(request)
 	c.bootstrap = &bootstrapClient{
 		secretKey: c.secretKey,
-		endpoint:  c.apiURL + bootstrapPath,
+		endpoint:  c.apiURL + wire.BootstrapPath,
 		request:   body,
 		http:      c.http,
 		now:       c.now,
@@ -134,13 +165,16 @@ func New(options ...Option) (*Client, error) {
 	return c, nil
 }
 
-func defaultLogf(format string, args ...any) {
-	// Values that came from a request are quoted where they are formatted.
-	log.Printf("farthershore: "+format, args...) //nolint:gosec // G706: see above
+// ReplayProtection says how far replay protection reaches:
+// [ReplayModeSingleInstance] with the default in-memory store, which covers
+// this process only, or [ReplayModeShared] with a store passed to
+// [WithNonceStore], which covers every replica that shares it.
+func (c *Client) ReplayProtection() ReplayMode {
+	if c.sharedNonces {
+		return ReplayModeShared
+	}
+	return ReplayModeSingleInstance
 }
-
-// SecretKeyEnv is the environment variable [New] reads the secret key from.
-const SecretKeyEnv = "FS_SECRET_KEY"
 
 // Ready loads the client's configuration and tells the platform this process
 // is ready to serve. Calling it is optional; it turns a bad secret key into a
@@ -149,7 +183,7 @@ func (c *Client) Ready(ctx context.Context) error {
 	if _, err := c.bootstrap.get(); err != nil {
 		return err
 	}
-	c.reportHealth(ctx, "ready")
+	c.reportHealth(ctx, wire.HealthReady)
 	return nil
 }
 
@@ -165,7 +199,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	if err := c.pending.wait(ctx); err != nil {
 		return err
 	}
-	c.reportHealth(ctx, "stopping")
+	c.reportHealth(ctx, wire.HealthStopping)
 	return nil
 }
 
@@ -213,19 +247,19 @@ func (d *deliveries) wait(ctx context.Context) error {
 }
 
 func (c *Client) reportHealth(ctx context.Context, status string) {
-	payload := map[string]string{"status": status}
+	payload := map[string]string{wire.FieldStatus: status}
 	if c.instanceID != "" {
-		payload["instanceId"] = c.instanceID
+		payload[wire.FieldInstanceID] = c.instanceID
 	}
 	body, _ := json.Marshal(payload)
 	ctx, cancel := context.WithTimeout(ctx, healthDeadline)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+healthPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+wire.HealthPath, bytes.NewReader(body))
 	if err != nil {
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+c.secretKey)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+c.secretKey)
+	req.Header.Set(wire.HeaderContentType, wire.ContentTypeJSON)
 	if res, err := c.http.Do(req); err == nil {
 		_ = res.Body.Close()
 	}
@@ -264,7 +298,7 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 		refresh:       c.bootstrap.refresh,
 		age:           c.bootstrap.ageSeconds,
 		now:           c.now,
-		warn:          func(message string) { c.logf("%s", message) },
+		warn:          func(message string) { c.logger.Warn(message) },
 	}
 	verified, err := v.verify(ctx, req)
 	if err != nil {
@@ -295,7 +329,7 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 // call to the platform.
 func (c *Client) preflight(header func(string) (string, bool)) error {
 	if header == nil {
-		return newError(CodeMissingSignature, "request is missing the x-fs-signature header")
+		return newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
 	}
 	h, err := readSignedHeaders(header)
 	if err != nil {
@@ -319,7 +353,8 @@ func (c *Client) finish(verified *Context, headersOpen bool) {
 	}
 	end := func(ctx context.Context) {
 		if _, err := meter.End(ctx); err != nil {
-			c.logf("stream usage for request %s was not recorded: %v", verified.RequestID, err)
+			c.logger.Error("farthershore: stream usage was not recorded",
+				slog.String(logKeyRequestID, verified.RequestID), slog.Any(logKeyError, err))
 		}
 	}
 	if headersOpen {
@@ -353,14 +388,15 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 	c.pending.begin()
 	defer c.pending.end()
 	fail := func(format string, args ...any) error {
-		return &ReportError{Transport: TransportPostStream, Reason: fmt.Sprintf(format, args...)}
+		wrapped := fmt.Errorf(format, args...)
+		return &ReportError{Transport: TransportPostStream, Reason: wrapped.Error(), cause: errors.Unwrap(wrapped)}
 	}
 	if verified.SignedContext == nil || verified.SignedContext.SubscriptionID == "" {
 		return fail("this request carries no subscription, so usage reported after the response starts cannot be attributed; report before the response starts")
 	}
 	config, err := c.bootstrap.get()
 	if err != nil {
-		return fail("%v", err)
+		return fail("%w", err)
 	}
 	metering := config.Metering
 	if !metering.Enabled {
@@ -388,10 +424,10 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 	}
 	body, err := marshalJSON(event)
 	if err != nil {
-		return fail("%v", err)
+		return fail("%w", err)
 	}
 	endpoint := metering.Endpoint
-	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+	if !strings.HasPrefix(endpoint, wire.SchemeHTTP) && !strings.HasPrefix(endpoint, wire.SchemeHTTPS) {
 		endpoint = c.apiURL + endpoint
 	}
 	signature := wire.HMAC(body, metering.Credential)
@@ -411,7 +447,7 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 		retryable := err != nil || status == http.StatusTooManyRequests || status >= 500
 		if !retryable || attempt >= len(c.retryDelays) {
 			if err != nil {
-				return fail("%v", err)
+				return fail("%w", err)
 			}
 			reason := fmt.Sprintf("the platform returned HTTP %d", status)
 			if platform.Error.Code != "" {
@@ -429,7 +465,7 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return fail("gave up before the platform accepted the usage: %v", ctx.Err())
+			return fail("gave up before the platform accepted the usage: %w", ctx.Err())
 		}
 	}
 }
@@ -444,9 +480,9 @@ func (c *Client) postUsage(
 	if err != nil {
 		return 0, retryAfter, platform, err
 	}
-	req.Header.Set("Authorization", "Bearer "+credential)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+credential)
+	req.Header.Set(wire.HeaderContentType, wire.ContentTypeJSON)
+	req.Header.Set(wire.HeaderAccept, wire.ContentTypeJSON)
 	req.Header.Set(wire.HeaderMeteringSignature, signature)
 	res, err := c.http.Do(req)
 	if err != nil {
@@ -456,7 +492,7 @@ func (c *Client) postUsage(
 	if data, readErr := readBounded(res.Body); readErr == nil {
 		_ = json.Unmarshal(data, &platform)
 	}
-	if raw := res.Header.Get("Retry-After"); raw != "" {
+	if raw := res.Header.Get(wire.HeaderRetryAfter); raw != "" {
 		if seconds, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && seconds >= 0 {
 			retryAfter = time.Duration(seconds * float64(time.Second))
 		} else if at, parseErr := http.ParseTime(raw); parseErr == nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/farther-shore/backend-go/backendtest"
 	backendfiber "github.com/farther-shore/backend-go/fiber"
 	"github.com/farther-shore/backend-go/internal/conformance"
+	"github.com/farther-shore/backend-go/internal/wire"
 	"github.com/gofiber/fiber/v3"
 )
 
@@ -50,7 +51,7 @@ func TestConformance(t *testing.T) {
 		app.Post("/v1/echo", backendfiber.Require(), probe, func(c fiber.Ctx) error {
 			var body any
 			if err := c.Bind().JSON(&body); err != nil {
-				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_json"})
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": string(backend.ErrorCodeInvalidJSON)})
 			}
 			fsc := backendfiber.FromContext(c)
 			if _, err := fsc.Report(c.Context(), conformance.Call); err != nil {
@@ -153,7 +154,7 @@ func TestPathIsVerifiedAsSent(t *testing.T) {
 func TestWebhooksAreHandled(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
 	handled := ""
-	fs := platform.Client(backend.WithWebhookHandler(backend.EventPaymentFailed,
+	fs := platform.Client(backend.WithWebhookHandler(backend.WebhookEventTypePaymentFailed,
 		func(_ context.Context, event *backend.WebhookEvent) error {
 			handled = event.ID
 			return nil
@@ -161,7 +162,7 @@ func TestWebhooksAreHandled(t *testing.T) {
 	app := fiber.New()
 	app.Use(backendfiber.Middleware(fs))
 
-	res, err := app.Test(platform.Webhook(backend.EventPaymentFailed, map[string]any{"invoiceId": "in_1"}, backendtest.WebhookID("evt_fiber")))
+	res, err := app.Test(platform.Webhook(backend.WebhookEventTypePaymentFailed, map[string]any{"invoiceId": "in_1"}, backendtest.WebhookID("evt_fiber")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestLateReportNeverLandsOnAnotherRequestsResponse(t *testing.T) {
 	}
 	later := send("/v1/later", "org_2")
 	for name := range later.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-fs-metering") {
+		if strings.HasPrefix(strings.ToLower(name), wire.HeaderMetering) {
 			t.Errorf("another request's usage and secret key were written onto this response (%s)", name)
 		}
 	}
@@ -270,7 +271,7 @@ func TestStreamWriterNeverWritesResponseHeaders(t *testing.T) {
 		t.Errorf("a report inside the stream writer travelled as %q", transport)
 	}
 	for name := range res.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-fs-metering") {
+		if strings.HasPrefix(strings.ToLower(name), wire.HeaderMetering) {
 			t.Errorf("the stream writer wrote %s onto the response", name)
 		}
 	}

@@ -35,34 +35,34 @@ var (
 	}
 	// webhookDataFields lists, for each known event type, the data fields
 	// whose type is checked when present.
-	webhookDataFields = map[string]map[string]webhookFieldKind{
-		EventSubscriptionCreated: {"subscriptionId": fieldString, "compiledPlanId": fieldNullableString},
-		EventSubscriptionUpdated: {
+	webhookDataFields = map[WebhookEventType]map[string]webhookFieldKind{
+		WebhookEventTypeSubscriptionCreated: {"subscriptionId": fieldString, "compiledPlanId": fieldNullableString},
+		WebhookEventTypeSubscriptionUpdated: {
 			"subscriptionId": fieldString, "reason": fieldString, "lifecycle": fieldString,
 			"compiledPlanId": fieldNullableString,
 		},
-		EventSubscriptionCanceled: {"subscriptionId": fieldString, "reason": fieldString, "lifecycle": fieldString},
-		EventPaymentSucceeded:     paymentFields,
-		EventPaymentFailed:        paymentFields,
-		EventEntitlementChanged: {
+		WebhookEventTypeSubscriptionCanceled: {"subscriptionId": fieldString, "reason": fieldString, "lifecycle": fieldString},
+		WebhookEventTypePaymentSucceeded:     paymentFields,
+		WebhookEventTypePaymentFailed:        paymentFields,
+		WebhookEventTypeEntitlementChanged: {
 			"compiledPlanId": fieldString, "lineageId": fieldNullableString, "status": fieldString,
 		},
-		EventUsageThresholdReached: {
+		WebhookEventTypeUsageThresholdReached: {
 			"subscriptionId": fieldString, "subscriberId": fieldString, "limitId": fieldString,
 			"threshold": fieldString, "windowStartMs": fieldNumber, "windowEndMs": fieldNumber,
 		},
-		EventBalanceLow:       balanceFields,
-		EventBalanceExhausted: balanceFields,
-		EventCustomerCreated: {
+		WebhookEventTypeBalanceLow:       balanceFields,
+		WebhookEventTypeBalanceExhausted: balanceFields,
+		WebhookEventTypeCustomerCreated: {
 			"customerId": fieldString, "email": fieldNullableString, "createdAt": fieldString,
 		},
-		EventCustomerDeleted: {
+		WebhookEventTypeCustomerDeleted: {
 			"customerId": fieldString, "email": fieldNullableString, "deletedAt": fieldString,
 		},
-		EventCustomerMemberAdded:   memberFields("addedAt"),
-		EventCustomerMemberUpdated: memberFields("updatedAt"),
-		EventCustomerMemberRemoved: memberFields("removedAt"),
-		EventWebhookTest:           nil,
+		WebhookEventTypeCustomerMemberAdded:   memberFields("addedAt"),
+		WebhookEventTypeCustomerMemberUpdated: memberFields("updatedAt"),
+		WebhookEventTypeCustomerMemberRemoved: memberFields("removedAt"),
+		WebhookEventTypeWebhookTest:           nil,
 	}
 )
 
@@ -91,7 +91,7 @@ func knownWebhookEvent(envelope webhookEnvelope, fields map[string]webhookFieldK
 	if label, ok = environmentLabelOf(envelope.Environment, environmentID); !ok {
 		return nil, false
 	}
-	if *envelope.Type == EventWebhookTest {
+	if WebhookEventType(*envelope.Type) == WebhookEventTypeWebhookTest {
 		_, hasBusiness := data["businessId"].(string)
 		_, hasSentAt := data["sentAt"].(string)
 		if !hasBusiness || !hasSentAt {
@@ -109,7 +109,7 @@ func knownWebhookEvent(envelope webhookEnvelope, fields map[string]webhookFieldK
 	}
 	return &WebhookEvent{
 		ID:          *envelope.ID,
-		Type:        *envelope.Type,
+		Type:        WebhookEventType(*envelope.Type),
 		CreatedAt:   createdAt,
 		BusinessID:  businessID,
 		Environment: Environment{EnvironmentLabel: label, IsProduction: environmentID == nil},

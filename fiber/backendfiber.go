@@ -1,6 +1,6 @@
 // Package backendfiber connects the Farther Shore backend SDK to Fiber v3.
 //
-//	fs, err := backend.New()
+//	fs, err := backend.New() // reads the secret key from FS_SECRET_KEY
 //	if err != nil {
 //		log.Fatal(err)
 //	}
@@ -20,7 +20,6 @@ package backendfiber
 import (
 	"bufio"
 	"errors"
-	"strings"
 
 	backend "github.com/farther-shore/backend-go"
 	"github.com/gofiber/fiber/v3"
@@ -79,7 +78,7 @@ func Middleware(fs *backend.Client) fiber.Handler {
 
 		var platformHeaders []string
 		for name := range request.Header.All() {
-			if strings.HasPrefix(strings.ToLower(string(name)), "x-fs-") {
+			if backend.IsPlatformHeader(string(name)) {
 				platformHeaders = append(platformHeaders, string(name))
 			}
 		}

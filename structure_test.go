@@ -108,9 +108,13 @@ func TestPackagesDependInOneDirection(t *testing.T) {
 		"fiber":                {modulePath},
 	}
 	testOnly := map[string][]string{
-		".":     {modulePath, modulePath + "/backendtest", modulePath + "/internal/conformance"},
-		"gin":   {modulePath + "/backendtest", modulePath + "/internal/conformance", modulePath + "/gin"},
-		"fiber": {modulePath + "/backendtest", modulePath + "/internal/conformance", modulePath + "/fiber"},
+		".": {modulePath, modulePath + "/backendtest", modulePath + "/internal/conformance", modulePath + "/internal/wire"},
+		"gin": {
+			modulePath + "/backendtest", modulePath + "/internal/conformance", modulePath + "/internal/wire", modulePath + "/gin",
+		},
+		"fiber": {
+			modulePath + "/backendtest", modulePath + "/internal/conformance", modulePath + "/internal/wire", modulePath + "/fiber",
+		},
 	}
 	for _, file := range moduleSources(t) {
 		permitted, known := allowed[file.dir]
@@ -225,4 +229,28 @@ func receiverIsExported(receivers *ast.FieldList) bool {
 	}
 	name, ok := expression.(*ast.Ident)
 	return ok && name.IsExported()
+}
+
+// Options are set in code. The one value read from the environment is the
+// secret key, in client.go, through the SecretKeyEnv constant.
+func TestOnlyTheSecretKeyIsReadFromTheEnvironment(t *testing.T) {
+	for _, file := range moduleSources(t) {
+		if file.test {
+			continue
+		}
+		source, err := os.ReadFile(filepath.FromSlash(file.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, call := range []string{"os.Getenv(", "os.LookupEnv(", "os.Environ("} {
+			for _, line := range strings.Split(string(source), "\n") {
+				if !strings.Contains(line, call) {
+					continue
+				}
+				if file.path != "client.go" || !strings.Contains(line, call+"SecretKeyEnv)") {
+					t.Errorf("%s reads the environment: %s", file.path, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
 }

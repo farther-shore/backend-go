@@ -1,6 +1,6 @@
 // Package backendgin connects the Farther Shore backend SDK to Gin.
 //
-//	fs, err := backend.New()
+//	fs, err := backend.New() // reads the secret key from FS_SECRET_KEY
 //	if err != nil {
 //		log.Fatal(err)
 //	}
@@ -18,7 +18,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const contextKey = "farthershore"
+// contextKey is an unexported type, so the verified request cannot collide
+// with another middleware's value in Gin's Keys.
+type contextKey struct{}
 
 // Middleware verifies every request before it reaches a handler. A request
 // that fails is aborted with the error's status and the JSON body
@@ -40,7 +42,7 @@ func Middleware(fs *backend.Client) gin.HandlerFunc {
 			Abort(c, err)
 			return
 		}
-		c.Set(contextKey, verified)
+		c.Set(contextKey{}, verified)
 		c.Request = c.Request.WithContext(backend.NewContext(c.Request.Context(), verified))
 		// Deferred so it also runs when a handler panics. After it, the SDK no
 		// longer touches Gin's writer.
@@ -53,7 +55,7 @@ func Middleware(fs *backend.Client) gin.HandlerFunc {
 // when there is none. The same value is available from
 // backend.FromContext(c.Request.Context()).
 func FromContext(c *gin.Context) *backend.Context {
-	if value, ok := c.Get(contextKey); ok {
+	if value, ok := c.Get(contextKey{}); ok {
 		verified, _ := value.(*backend.Context)
 		return verified
 	}

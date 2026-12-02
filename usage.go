@@ -37,18 +37,6 @@ type Usage struct {
 	UnitsConsumed map[string]string
 }
 
-// Transport says how a report reached the platform.
-type Transport string
-
-const (
-	// TransportResponseHeaders means the usage rode the response as signed
-	// headers, with no extra network call.
-	TransportResponseHeaders Transport = "in_band"
-	// TransportPostStream means the usage was delivered with a separate call
-	// after the response had started.
-	TransportPostStream Transport = "post_stream"
-)
-
 // ReportResult describes a report that was recorded.
 type ReportResult struct {
 	Transport Transport
@@ -64,10 +52,16 @@ type ReportError struct {
 	Code    string
 	Message string
 	Status  int
+
+	cause error
 }
 
 // Error implements the error interface.
 func (e *ReportError) Error() string { return "farthershore: usage not recorded: " + e.Reason }
+
+// Unwrap returns the error that caused the report to fail, such as a network
+// error or ctx's deadline, or nil when the platform refused it.
+func (e *ReportError) Unwrap() error { return e.cause }
 
 const (
 	measurementsVersion = 1
@@ -103,29 +97,29 @@ func (u Usage) unitsOnly() bool {
 
 func validateMeasurement(u Usage) (measurement, error) {
 	if !keyPattern.MatchString(u.Meter) {
-		return measurement{}, usageError(CodeInvalidMeterKey,
+		return measurement{}, usageError(ErrorCodeInvalidMeterKey,
 			"meter key %q must be 1-64 lowercase alphanumeric characters or underscores", u.Meter)
 	}
 	if len(u.Values) == 0 {
-		return measurement{}, usageError(CodeInvalidMeterKey, "a report requires at least one measure in Values")
+		return measurement{}, usageError(ErrorCodeInvalidMeterKey, "a report requires at least one measure in Values")
 	}
 	for measure, value := range u.Values {
 		if !keyPattern.MatchString(measure) {
-			return measurement{}, usageError(CodeInvalidMeterKey,
+			return measurement{}, usageError(ErrorCodeInvalidMeterKey,
 				"measure key %q must be 1-64 lowercase alphanumeric characters or underscores", measure)
 		}
 		if value < 0 || value > maxSafeInteger {
-			return measurement{}, usageError(CodeInvalidMeterValue,
+			return measurement{}, usageError(ErrorCodeInvalidMeterValue,
 				"Values[%q] must be a non-negative integer no larger than 2^53-1", measure)
 		}
 	}
 	for dimension, value := range u.Dims {
 		if !keyPattern.MatchString(dimension) {
-			return measurement{}, usageError(CodeInvalidMeterKey,
+			return measurement{}, usageError(ErrorCodeInvalidMeterKey,
 				"dimension key %q must be 1-64 lowercase alphanumeric characters or underscores", dimension)
 		}
 		if !dimValuePattern.MatchString(value) {
-			return measurement{}, usageError(CodeInvalidMeterKey,
+			return measurement{}, usageError(ErrorCodeInvalidMeterKey,
 				"Dims[%q] must be a 1-128 character selector value", dimension)
 		}
 	}
@@ -138,18 +132,18 @@ func validateMeasurement(u Usage) (measurement, error) {
 
 func validateUnits(units map[string]string) error {
 	if len(units) == 0 {
-		return usageError(CodeInvalidUnitsConsumed, "UnitsConsumed must name at least one usage unit")
+		return usageError(ErrorCodeInvalidUnitsConsumed, "UnitsConsumed must name at least one usage unit")
 	}
 	if len(units) > maxUnitsEntries {
-		return usageError(CodeInvalidUnitsConsumed, "UnitsConsumed may name at most %d usage units", maxUnitsEntries)
+		return usageError(ErrorCodeInvalidUnitsConsumed, "UnitsConsumed may name at most %d usage units", maxUnitsEntries)
 	}
 	for key, value := range units {
 		if !unitKeyPattern.MatchString(key) || reservedUnitKeys[key] {
-			return usageError(CodeInvalidUnitsConsumed,
+			return usageError(ErrorCodeInvalidUnitsConsumed,
 				"UnitsConsumed key %q must be a usage unit key (1-128 letters, digits, underscores or hyphens)", key)
 		}
 		if !unitValuePattern.MatchString(value) {
-			return usageError(CodeInvalidUnitsConsumed,
+			return usageError(ErrorCodeInvalidUnitsConsumed,
 				"UnitsConsumed[%q] must be a non-negative decimal string with at most 9 whole and 9 fractional digits, such as \"12.5\"", key)
 		}
 	}
@@ -175,7 +169,7 @@ func sumUnits(all ...map[string]string) (map[string]string, error) {
 		return nil, nil
 	}
 	if len(totals) > maxUnitsEntries {
-		return nil, usageError(CodeInvalidUnitsConsumed, "one request may report at most %d usage units", maxUnitsEntries)
+		return nil, usageError(ErrorCodeInvalidUnitsConsumed, "one request may report at most %d usage units", maxUnitsEntries)
 	}
 	out := make(map[string]string, len(totals))
 	for key, total := range totals {
@@ -185,7 +179,7 @@ func sumUnits(all ...map[string]string) (map[string]string, error) {
 			text += "." + digits
 		}
 		if !unitValuePattern.MatchString(text) {
-			return nil, usageError(CodeInvalidUnitsConsumed, "UnitsConsumed[%q] total exceeds 9 whole digits", key)
+			return nil, usageError(ErrorCodeInvalidUnitsConsumed, "UnitsConsumed[%q] total exceeds 9 whole digits", key)
 		}
 		out[key] = text
 	}
@@ -263,10 +257,11 @@ func (r *reporter) responseOpen() bool {
 
 func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, error) {
 	if r == nil {
-		return ReportResult{}, errors.New("farthershore: this context was not produced by request verification and cannot report usage")
+		return ReportResult{}, newError(ErrorCodeContextUnverified,
+			"this context was not produced by request verification and cannot report usage")
 	}
 	if len(usage) == 0 {
-		return ReportResult{}, usageError(CodeInvalidMeterKey, "Report needs at least one Usage")
+		return ReportResult{}, usageError(ErrorCodeInvalidMeterKey, "Report needs at least one Usage")
 	}
 	var measurements []measurement
 	var unitMaps []map[string]string
@@ -285,7 +280,7 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 			return ReportResult{}, err
 		}
 		if len(measurements) > 0 && !sameDims(measurements[0].Dims, m.Dims) {
-			return ReportResult{}, usageError(CodeInvalidMeterValue,
+			return ReportResult{}, usageError(ErrorCodeInvalidMeterValue,
 				"one report carries one set of Dims: report each set on its own request")
 		}
 		measurements = append(measurements, m)
@@ -323,7 +318,7 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 		if errors.As(err, &reportErr) {
 			return ReportResult{}, reportErr
 		}
-		return ReportResult{}, &ReportError{Transport: TransportPostStream, Reason: err.Error()}
+		return ReportResult{}, &ReportError{Transport: TransportPostStream, Reason: err.Error(), cause: err}
 	}
 	return ReportResult{Transport: TransportPostStream}, nil
 }

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +20,8 @@ import (
 
 //go:embed adapter-conformance.json
 var suiteJSON []byte
+
+const contentTypeHeader = "Content-Type"
 
 // App is the reference app, started with the adapter under test. The JSON
 // file describes its five routes.
@@ -121,7 +122,7 @@ func Run(t *testing.T, start func(fs *backend.Client, ran func()) App) {
 					t.Fatal(err)
 				}
 				if tc.Request.ContentType != "" {
-					req.Header.Set("Content-Type", tc.Request.ContentType)
+					req.Header.Set(contentTypeHeader, tc.Request.ContentType)
 				}
 				return req
 			}
@@ -233,7 +234,7 @@ func Run(t *testing.T, start func(fs *backend.Client, ran func()) App) {
 func PlatformHeaders(names []string) []string {
 	found := []string{}
 	for _, name := range names {
-		if strings.HasPrefix(strings.ToLower(name), "x-fs-") {
+		if backend.IsPlatformHeader(name) {
 			found = append(found, name)
 		}
 	}

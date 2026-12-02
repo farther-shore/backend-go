@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/farther-shore/backend-go/internal/wire"
 )
 
 type webhookSecretCache struct {
@@ -63,19 +65,19 @@ func (c *Client) webhookSecrets(force bool) ([]webhookSecret, error) {
 
 func (c *Client) fetchWebhookSecrets() (*webhookSecretsResponse, error) {
 	unavailable := func(format string, args ...any) error {
-		return newErrorStatus(codeWebhookSecretsUnavailable, http.StatusServiceUnavailable, format, args...)
+		return newError(ErrorCodeWebhookSecretsUnavailable, format, args...)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), webhookSecretsDeadline)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL+webhookSecretsPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL+wire.WebhookSecretsPath, nil)
 	if err != nil {
-		return nil, unavailable("%v", err)
+		return nil, unavailable("%w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.secretKey)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+c.secretKey)
+	req.Header.Set(wire.HeaderAccept, wire.ContentTypeJSON)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, unavailable("webhook signing secrets could not be read: %v", err)
+		return nil, unavailable("webhook signing secrets could not be read: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
@@ -83,17 +85,17 @@ func (c *Client) fetchWebhookSecrets() (*webhookSecretsResponse, error) {
 	}
 	data, err := readBounded(res.Body)
 	if err != nil {
-		return nil, unavailable("%v", err)
+		return nil, unavailable("%w", err)
 	}
 	var body webhookSecretsResponse
 	if err := json.Unmarshal(data, &body); err != nil {
-		return nil, unavailable("%v", err)
+		return nil, unavailable("%w", err)
 	}
 	return &body, nil
 }
 
 func flattenWebhookSecrets(body *webhookSecretsResponse, now time.Time) ([]webhookSecret, error) {
-	invalid := newErrorStatus(codeWebhookSecretsUnavailable, http.StatusServiceUnavailable,
+	invalid := newError(ErrorCodeWebhookSecretsUnavailable,
 		"webhook signing secret authorization is missing or invalid")
 	var secrets []webhookSecret
 	for _, entry := range body.Secrets {
@@ -116,7 +118,7 @@ func flattenWebhookSecrets(body *webhookSecretsResponse, now time.Time) ([]webho
 		}
 	}
 	if len(secrets) == 0 {
-		return nil, newErrorStatus(codeWebhookSecretMissing, http.StatusServiceUnavailable,
+		return nil, newError(ErrorCodeWebhookSecretMissing,
 			"no webhook signing secret is available for this key; bind a backend URL or create a webhook endpoint within the key's scope")
 	}
 	return secrets, nil

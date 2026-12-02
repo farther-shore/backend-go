@@ -12,21 +12,21 @@ func TestTimestampWindowCannotWrapAround(t *testing.T) {
 	const now, window, skew = int64(1_750_000_000), int64(300), int64(5)
 	for name, tc := range map[string]struct {
 		timestamp int64
-		code      Code
+		code      ErrorCode
 	}{
 		"now":                       {now, ""},
 		"edge of the window":        {now - 300, ""},
 		"future edge":               {now + 300, ""},
-		"inside the skew":           {now - 303, CodeClockSkew},
-		"future, inside the skew":   {now + 305, CodeClockSkew},
-		"past the skew":             {now - 306, CodeExpiredSignature},
-		"far future":                {now + 306, CodeExpiredSignature},
-		"smallest integer":          {math.MinInt64, CodeExpiredSignature},
-		"largest integer":           {math.MaxInt64, CodeExpiredSignature},
-		"now plus smallest integer": {now + math.MinInt64, CodeExpiredSignature},
+		"inside the skew":           {now - 303, ErrorCodeClockSkew},
+		"future, inside the skew":   {now + 305, ErrorCodeClockSkew},
+		"past the skew":             {now - 306, ErrorCodeExpiredSignature},
+		"far future":                {now + 306, ErrorCodeExpiredSignature},
+		"smallest integer":          {math.MinInt64, ErrorCodeExpiredSignature},
+		"largest integer":           {math.MaxInt64, ErrorCodeExpiredSignature},
+		"now plus smallest integer": {now + math.MinInt64, ErrorCodeExpiredSignature},
 	} {
 		err := checkTimestamp(now, tc.timestamp, window, skew)
-		var got Code
+		var got ErrorCode
 		var refused *Error
 		if errors.As(err, &refused) {
 			got = refused.Code
@@ -81,7 +81,7 @@ func TestCallerDerivationMatchesThePlatform(t *testing.T) {
 	base := func(overrides map[string]any) *SignedContext {
 		claims := map[string]any{
 			"cv": float64(2), "sub": "svc_1", "org": "org_1", "businessId": "biz_1",
-			"subjectKind": "service", "environmentId": nil,
+			"subjectKind": string(SubjectKindService), "environmentId": nil,
 		}
 		for key, value := range overrides {
 			if value == nil {
@@ -106,13 +106,13 @@ func TestCallerDerivationMatchesThePlatform(t *testing.T) {
 		"service, client_id and act disagree": {map[string]any{"client_id": "a", "act": map[string]any{"sub": "b"}}, false, nil},
 		"service, account disagrees with sub": {map[string]any{"serviceAccountId": "svc_2"}, false, nil},
 		"service, empty client_id":            {map[string]any{"client_id": ""}, false, nil},
-		"member, session": {map[string]any{"subjectKind": "member", "sub": "mem_1"}, true,
-			func(p *Principal) bool { return p.Subject.Via == "session" && p.Subject.MemberID == "mem_1" }},
-		"member, personal key": {map[string]any{"subjectKind": "member", "act": map[string]any{"sub": "key_3"}}, true,
-			func(p *Principal) bool { return p.Subject.Via == "api_key" && p.Subject.KeyID == "key_3" }},
-		"member, act without a sub":  {map[string]any{"subjectKind": "member", "act": map[string]any{}}, false, nil},
-		"member, act is a string":    {map[string]any{"subjectKind": "member", "act": "x"}, false, nil},
-		"member, act is a list":      {map[string]any{"subjectKind": "member", "act": []any{}}, false, nil},
+		"member, session": {map[string]any{"subjectKind": string(SubjectKindMember), "sub": "mem_1"}, true,
+			func(p *Principal) bool { return p.Subject.Via == MemberViaSession && p.Subject.MemberID == "mem_1" }},
+		"member, personal key": {map[string]any{"subjectKind": string(SubjectKindMember), "act": map[string]any{"sub": "key_3"}}, true,
+			func(p *Principal) bool { return p.Subject.Via == MemberViaAPIKey && p.Subject.KeyID == "key_3" }},
+		"member, act without a sub":  {map[string]any{"subjectKind": string(SubjectKindMember), "act": map[string]any{}}, false, nil},
+		"member, act is a string":    {map[string]any{"subjectKind": string(SubjectKindMember), "act": "x"}, false, nil},
+		"member, act is a list":      {map[string]any{"subjectKind": string(SubjectKindMember), "act": []any{}}, false, nil},
 		"unknown subject kind":       {map[string]any{"subjectKind": "robot"}, false, nil},
 		"no subject kind":            {map[string]any{"subjectKind": nil}, false, nil},
 		"blank org":                  {map[string]any{"org": "   "}, false, nil},
@@ -122,10 +122,10 @@ func TestCallerDerivationMatchesThePlatform(t *testing.T) {
 		"empty permissions are fine": {map[string]any{"permissions": []any{}}, true, func(*Principal) bool { return true }},
 		"unknown decision":           {map[string]any{"unassignedPermissionDecision": "maybe"}, false, nil},
 		// The platform trims a byte-order mark but not a next-line character.
-		"a byte-order mark is trimmed": {map[string]any{"subjectKind": "member", "sub": "mem_1\uFEFF"}, true,
+		"a byte-order mark is trimmed": {map[string]any{"subjectKind": string(SubjectKindMember), "sub": "mem_1\uFEFF"}, true,
 			func(p *Principal) bool { return p.Subject.MemberID == "mem_1" }},
 		"only a byte-order mark": {map[string]any{"sub": "\uFEFF"}, false, nil},
-		"a next-line character is kept": {map[string]any{"subjectKind": "member", "sub": "\u0085"}, true,
+		"a next-line character is kept": {map[string]any{"subjectKind": string(SubjectKindMember), "sub": "\u0085"}, true,
 			func(p *Principal) bool { return p.Subject.MemberID == "\u0085" }},
 	} {
 		principal, ok := PrincipalFromContext(base(tc.claims))

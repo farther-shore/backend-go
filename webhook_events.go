@@ -5,35 +5,11 @@ import (
 	"time"
 )
 
-// Webhook event types. Farther Shore delivers these to [WebhookPath].
-const (
-	EventSubscriptionCreated   = "subscription.created"
-	EventSubscriptionUpdated   = "subscription.updated"
-	EventSubscriptionCanceled  = "subscription.canceled"
-	EventPaymentSucceeded      = "payment.succeeded"
-	EventPaymentFailed         = "payment.failed"
-	EventEntitlementChanged    = "entitlement.changed"
-	EventUsageThresholdReached = "usage.threshold_reached"
-	EventBalanceLow            = "balance.low"
-	EventBalanceExhausted      = "balance.exhausted"
-	EventCustomerCreated       = "customer.created"
-	EventCustomerDeleted       = "customer.deleted"
-	EventCustomerMemberAdded   = "customer.member.added"
-	EventCustomerMemberUpdated = "customer.member.updated"
-	EventCustomerMemberRemoved = "customer.member.removed"
-	// EventWebhookTest is sent when a test delivery is requested.
-	EventWebhookTest = "webhook.test"
-)
-
 // MaxWebhookBodyBytes is the largest webhook body accepted (1 MiB).
 const MaxWebhookBodyBytes = 1 << 20
 
 const (
-	webhookIDHeader        = "webhook-id"
-	webhookTimestampHeader = "webhook-timestamp"
-	webhookSignatureHeader = "webhook-signature"
 	webhookTolerance       = 300
-	webhookSecretsPath     = "/v1/runtime/webhook-secrets"
 	webhookSecretsDeadline = 5 * time.Second
 	webhookSecretsMaxCache = 300 * time.Second
 	webhookForcedRefresh   = 10 * time.Second
@@ -42,8 +18,10 @@ const (
 // WebhookEvent is one verified event from Farther Shore.
 type WebhookEvent struct {
 	// ID is unique per event and the same across redeliveries of it.
-	ID   string
-	Type string
+	ID string
+	// Type is the event's type. A type newer than this SDK reaches only the
+	// handler set with [WithUnknownWebhookHandler].
+	Type WebhookEventType
 	// CreatedAt is the event's creation time, as sent (RFC 3339).
 	CreatedAt   string
 	BusinessID  string

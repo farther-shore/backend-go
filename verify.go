@@ -101,7 +101,7 @@ func readSignedHeaders(header func(string) (string, bool)) (signedHeaders, error
 		bodyHash: get(wire.HeaderBodyHash), context: get(wire.HeaderContext),
 	}
 	if h.signature == "" {
-		return h, newError(CodeMissingSignature, "request is missing the x-fs-signature header")
+		return h, newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
 	}
 	var hasEnvironment, hasPolicyVersion bool
 	h.environment, hasEnvironment = header(wire.HeaderEnvironmentID)
@@ -109,18 +109,18 @@ func readSignedHeaders(header func(string) (string, bool)) (signedHeaders, error
 	timestamp := get(wire.HeaderTimestamp)
 	if h.keyID == "" || h.requestID == "" || timestamp == "" || h.businessID == "" ||
 		h.backendID == "" || !hasEnvironment || !hasPolicyVersion || h.bodyHash == "" {
-		return h, newError(CodeMalformedSignature, "request is missing one or more required x-fs-* headers")
+		return h, newError(ErrorCodeMalformedSignature, "request is missing one or more required %s* headers", wire.HeaderPrefix)
 	}
 	var err error
 	if h.timestamp, err = strconv.ParseInt(timestamp, 10, 64); err != nil {
-		return h, newError(CodeMalformedSignature, "x-fs-timestamp is not an integer")
+		return h, newError(ErrorCodeMalformedSignature, "%s is not an integer", wire.HeaderTimestamp)
 	}
 	return h, nil
 }
 
 func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	if req.Header == nil {
-		return nil, newError(CodeMissingSignature, "request is missing the x-fs-signature header")
+		return nil, newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
 	}
 	h, err := readSignedHeaders(req.Header)
 	if err != nil {
@@ -138,13 +138,10 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 		return nil, err
 	}
 	if signedBodyHash != bodyHash {
-		return nil, newError(CodeBodyHashMismatch, "recomputed body hash does not match the signed x-fs-body-hash")
+		return nil, newError(ErrorCodeBodyHashMismatch, "recomputed body hash does not match the signed %s", wire.HeaderBodyHash)
 	}
 	if v.businessID != "" && businessID != v.businessID {
-		return nil, newError(CodeRouteMismatch, "signed business-id does not match this backend's business")
-	}
-	if len(v.backendIDs) > 0 && !v.backendIDs[backendID] {
-		return nil, newError(CodeRouteMismatch, "signed backend-id is not one this deployment serves")
+		return nil, newError(ErrorCodeRouteMismatch, "signed business-id does not match this backend's business")
 	}
 
 	contextHeader := h.context
@@ -168,10 +165,10 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	}
 	ok, err := wire.VerifyKey(canonical, signature, key)
 	if err != nil {
-		return nil, newError(CodeMalformedSignature, "x-fs-signature could not be decoded or verified")
+		return nil, newError(ErrorCodeMalformedSignature, "%s could not be decoded or verified", wire.HeaderSignature)
 	}
 	if !ok {
-		return nil, newError(CodeBadSignature, "Ed25519 signature verification failed")
+		return nil, newError(ErrorCodeBadSignature, "Ed25519 signature verification failed")
 	}
 
 	var environmentID *string
@@ -183,13 +180,14 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 		return nil, err
 	}
 	if signed != nil && !signed.environmentMatches(environmentID) {
-		return nil, newError(CodeEnvironmentMismatch, "the signed context disagrees with the signed environment header")
+		return nil, newError(ErrorCodeEnvironmentMismatch, "the signed context disagrees with the signed environment header")
 	}
 	if err := v.accepts.check(environmentID); err != nil {
 		return nil, err
 	}
 
-	// The environment and route checks share one configuration refresh.
+	// The backend, environment and route checks share one configuration
+	// refresh.
 	var refreshed *bootstrapResponse
 	var refreshErr error
 	refreshDone := false
@@ -200,15 +198,21 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 		}
 		return refreshed, refreshErr
 	}
-	label, err := v.resolveEnvironment(environmentID, refresh)
+	// Once this request has refreshed, a later gate reads that result without
+	// asking the limiter again: the fetch already happened.
+	acquire := func(key string) bool { return refreshDone || v.limiter.tryAcquire(key) }
+	if err := v.checkBackend(backendID, acquire, refresh); err != nil {
+		return nil, err
+	}
+	label, err := v.resolveEnvironment(environmentID, acquire, refresh)
 	if err != nil {
 		return nil, err
 	}
 	// The key serves this environment; the client may be set up for fewer.
 	if !servesEnvironment(v.serving, label) {
-		return nil, newError(CodeEnvironmentMismatch, "the request is for an environment this client is not set up to serve")
+		return nil, newError(ErrorCodeEnvironmentMismatch, "the request is for an environment this client is not set up to serve")
 	}
-	if err := v.checkRoute(routeID, policyVersion, refresh); err != nil {
+	if err := v.checkRoute(routeID, policyVersion, acquire, refresh); err != nil {
 		return nil, err
 	}
 
@@ -216,11 +220,11 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	// retried unchanged, and unsigned traffic cannot fill the store.
 	seen, err := v.nonces.CheckAndRemember(ctx, requestID)
 	if err != nil {
-		return nil, newError(CodeReplayedNonce,
-			"replay store is unavailable, refusing the request rather than skipping one-time-use enforcement: %v", err)
+		return nil, newError(ErrorCodeReplayedNonce,
+			"replay store is unavailable, refusing the request rather than skipping one-time-use enforcement: %w", err)
 	}
 	if seen {
-		return nil, newError(CodeReplayedNonce, "x-fs-request-id has already been seen (replay)")
+		return nil, newError(ErrorCodeReplayedNonce, "%s has already been seen (replay)", wire.HeaderRequestID)
 	}
 
 	verified := &Context{
@@ -236,7 +240,7 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	if signed != nil {
 		principal, ok := PrincipalFromContext(signed)
 		if !ok {
-			return nil, newError(CodeContextUnverified, "X-Fs-Context carried an invalid or incomplete consumer principal")
+			return nil, newError(ErrorCodeContextUnverified, "%s carried an invalid or incomplete consumer principal", wire.HeaderContext)
 		}
 		verified.Principal = principal
 		verified.SignedContext = signed
@@ -258,9 +262,9 @@ func checkTimestamp(now, timestamp, window, skew int64) error {
 	case timestamp >= now-window && timestamp <= now+window:
 		return nil
 	case timestamp >= now-window-skew && timestamp <= now+window+skew:
-		return newError(CodeClockSkew, "x-fs-timestamp is outside the replay window but within clock-skew tolerance")
+		return newError(ErrorCodeClockSkew, "%s is outside the replay window but within clock-skew tolerance", wire.HeaderTimestamp)
 	default:
-		return newError(CodeExpiredSignature, "x-fs-timestamp is outside the replay window")
+		return newError(ErrorCodeExpiredSignature, "%s is outside the replay window", wire.HeaderTimestamp)
 	}
 }
 
@@ -271,7 +275,7 @@ func bodyHashOf(req Request) (string, error) {
 	case len(req.Body) == 0:
 		return wire.EmptyBodySHA256, nil
 	case len(req.Body) > wire.MaxBodyBytes:
-		return "", newError(CodeBodyTooLarge, "request body exceeds the %d-byte limit", wire.MaxBodyBytes)
+		return "", newError(ErrorCodeBodyTooLarge, "request body exceeds the %d-byte limit", wire.MaxBodyBytes)
 	default:
 		return wire.HashBody(req.Body), nil
 	}
@@ -283,10 +287,10 @@ func signedContextOf(header, businessID string) (*SignedContext, error) {
 	}
 	signed, ok := DecodeContext(header)
 	if !ok {
-		return nil, newError(CodeContextUnverified, "X-Fs-Context payload could not be parsed as a cv=2 claim")
+		return nil, newError(ErrorCodeContextUnverified, "%s payload could not be parsed as a cv=2 claim", wire.HeaderContext)
 	}
 	if signed.BusinessID != businessID {
-		return nil, newError(CodeContextUnverified, "X-Fs-Context was minted for a different business than the signed request")
+		return nil, newError(ErrorCodeContextUnverified, "%s was minted for a different business than the signed request", wire.HeaderContext)
 	}
 	return signed, nil
 }
@@ -299,7 +303,7 @@ func (a environmentAccepts) check(environmentID *string) error {
 		if a.Production {
 			return nil
 		}
-		return newError(CodeEnvironmentMismatch, "the request is for production, which this secret key does not serve")
+		return newError(ErrorCodeEnvironmentMismatch, "the request is for production, which this secret key does not serve")
 	}
 	if a.AllNonProduction {
 		return nil
@@ -309,7 +313,7 @@ func (a environmentAccepts) check(environmentID *string) error {
 			return nil
 		}
 	}
-	return newError(CodeEnvironmentMismatch, "the request is for an environment this secret key does not serve")
+	return newError(ErrorCodeEnvironmentMismatch, "the request is for an environment this secret key does not serve")
 }
 
 func findEnvironment(labels []EnvironmentLabel, id *string) (EnvironmentLabel, bool) {
@@ -321,29 +325,50 @@ func findEnvironment(labels []EnvironmentLabel, id *string) (EnvironmentLabel, b
 	return EnvironmentLabel{}, false
 }
 
-func (v *verifier) resolveEnvironment(id *string, refresh func() (*bootstrapResponse, error)) (EnvironmentLabel, error) {
+func (v *verifier) resolveEnvironment(id *string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) (EnvironmentLabel, error) {
 	if label, ok := findEnvironment(v.environments, id); ok {
 		return label, nil
 	}
-	key := "environment:production"
+	key := "environment:" + string(EnvironmentKindProduction)
 	if id != nil {
 		key = "environment:" + *id
 	}
-	if v.limiter.tryAcquire(key) {
+	if acquire(key) {
 		if fresh, err := refresh(); err == nil && fresh != nil {
 			if label, ok := findEnvironment(fresh.Environments, id); ok {
 				return label, nil
 			}
 		}
 	}
-	return EnvironmentLabel{}, newError(CodeEnvironmentUnknown, "the signed environment is unknown after bootstrap refresh")
+	return EnvironmentLabel{}, newError(ErrorCodeEnvironmentUnknown, "the signed environment is unknown after bootstrap refresh")
+}
+
+// checkBackend refuses a backend id this key does not serve. A key's backend
+// ids can grow while this process runs (a new preview deployment bound to the
+// same origin), and the gateway signs requests for the new id at once, so an
+// unknown id triggers one rate-limited refresh before the request is refused.
+// It runs only after the signature has verified.
+func (v *verifier) checkBackend(backendID string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) error {
+	if len(v.backendIDs) == 0 || v.backendIDs[backendID] {
+		return nil
+	}
+	if acquire("backend:" + backendID) {
+		fresh, err := refresh()
+		switch {
+		case err != nil:
+			v.warn(fmt.Sprintf("bootstrap refresh failed while resolving backend %q: %v", backendID, err))
+		case fresh != nil && fresh.backendSet[backendID]:
+			return nil
+		}
+	}
+	return newError(ErrorCodeRouteMismatch, "signed backend-id is not one this deployment serves")
 }
 
 // checkRoute refuses a route this backend does not serve. A newly released
 // route reaches the gateway before this process next refreshes its
 // configuration, so an unknown route (or a changed policy version) triggers
 // one rate-limited refresh before the request is refused.
-func (v *verifier) checkRoute(routeID, policyVersion string, refresh func() (*bootstrapResponse, error)) error {
+func (v *verifier) checkRoute(routeID, policyVersion string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) error {
 	if routeID == "" {
 		return nil
 	}
@@ -356,7 +381,7 @@ func (v *verifier) checkRoute(routeID, policyVersion string, refresh func() (*bo
 	if known[routeID] {
 		key = "policy:" + policyVersion
 	}
-	if v.limiter.tryAcquire(key) {
+	if acquire(key) {
 		fresh, err := refresh()
 		switch {
 		case err != nil:
@@ -374,12 +399,9 @@ func (v *verifier) checkRoute(routeID, policyVersion string, refresh func() (*bo
 	}
 	v.warn(fmt.Sprintf("signed route-id %q is not served by this backend (signed policyVersion=%s, cached policyVersion=%s, bootstrap age=%s)",
 		routeID, orDefault(policyVersion, "<none>"), orDefault(v.policyVersion, "<unknown>"), age))
-	return &Error{
-		Code:    CodeRouteUnknown,
-		Status:  StatusForCode(CodeRouteUnknown),
-		Message: fmt.Sprintf("signed route-id %q is not served by this backend", routeID),
-		Details: map[string]string{"routeId": routeID},
-	}
+	refused := newError(ErrorCodeRouteUnknown, "signed route-id %q is not served by this backend", routeID)
+	refused.Details = map[string]string{wire.FieldRouteID: routeID}
+	return refused
 }
 
 func orDefault(value, fallback string) string {

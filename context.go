@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -83,7 +84,7 @@ func (c *Context) MeterStream() *StreamMeter {
 			totals:  map[string]map[string]int64{},
 		}
 		if c.streamWarning != "" && c.client != nil {
-			c.client.logf("%s (route %s)", c.streamWarning, c.RouteID)
+			c.client.logger.Warn("farthershore: "+c.streamWarning, slog.String(logKeyRouteID, c.RouteID))
 		}
 	}
 	return c.meter
@@ -162,12 +163,22 @@ func (m *StreamMeter) Add(usage Usage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.done {
-		return usageError(CodeInvalidMeterValue, "Add was called after the stream meter ended; this request's usage has already been reported")
+		return usageError(ErrorCodeInvalidMeterValue, "Add was called after the stream meter ended; this request's usage has already been reported")
 	}
 	if usage.UnitsConsumed != nil {
 		if err := validateUnits(usage.UnitsConsumed); err != nil {
 			return err
 		}
+	}
+	// Check everything before changing anything, so a refused Add leaves the
+	// meter exactly as it was.
+	units := m.units
+	if usage.UnitsConsumed != nil {
+		summed, err := sumUnits(m.units, usage.UnitsConsumed)
+		if err != nil {
+			return err
+		}
+		units = summed
 	}
 	if !usage.unitsOnly() {
 		measured, err := validateMeasurement(usage)
@@ -175,31 +186,25 @@ func (m *StreamMeter) Add(usage Usage) error {
 			return err
 		}
 		if m.hasDims && !sameDims(m.dims, measured.Dims) {
-			return usageError(CodeInvalidMeterValue, "every measurement on one request carries the same Dims")
+			return usageError(ErrorCodeInvalidMeterValue, "every measurement on one request carries the same Dims")
+		}
+		totals := m.totals[measured.Meter]
+		for measure, value := range measured.Values {
+			if totals[measure] > maxSafeInteger-value {
+				return usageError(ErrorCodeInvalidMeterValue, "the running total of %q exceeds 2^53-1", measure)
+			}
 		}
 		m.dims, m.hasDims = measured.Dims, true
-		totals := m.totals[measured.Meter]
 		if totals == nil {
 			totals = map[string]int64{}
 			m.totals[measured.Meter] = totals
 			m.order = append(m.order, measured.Meter)
 		}
 		for measure, value := range measured.Values {
-			if totals[measure] > maxSafeInteger-value {
-				return usageError(CodeInvalidMeterValue, "the running total of %q exceeds 2^53-1", measure)
-			}
-		}
-		for measure, value := range measured.Values {
 			totals[measure] += value
 		}
 	}
-	if usage.UnitsConsumed != nil {
-		units, err := sumUnits(m.units, usage.UnitsConsumed)
-		if err != nil {
-			return err
-		}
-		m.units = units
-	}
+	m.units = units
 	return nil
 }
 

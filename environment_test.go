@@ -65,7 +65,7 @@ func TestEachEnvironmentReachesOnlyItsOwnDatabase(t *testing.T) {
 	}
 	signedFor := func(header http.Header) string { return header.Get("X-Test-Environment") }
 
-	fs := platform.Client(backend.WithWebhookHandler(backend.EventCustomerCreated,
+	fs := platform.Client(backend.WithWebhookHandler(backend.WebhookEventTypeCustomerCreated,
 		func(_ context.Context, event *backend.WebhookEvent) error {
 			// The event id carries the environment the test signed it for.
 			intended, _, _ := strings.Cut(event.ID, "/")
@@ -105,7 +105,7 @@ func TestEachEnvironmentReachesOnlyItsOwnDatabase(t *testing.T) {
 				if id != "" {
 					options = append(options, backendtest.WebhookEnvironment(id))
 				}
-				req := platform.Webhook(backend.EventCustomerCreated,
+				req := platform.Webhook(backend.WebhookEventTypeCustomerCreated,
 					map[string]any{"customerId": "cus_1", "createdAt": "2026-11-30T00:00:00Z"}, options...)
 				recorder := httptest.NewRecorder()
 				handler.ServeHTTP(recorder, req)

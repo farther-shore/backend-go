@@ -6,17 +6,6 @@ import (
 	"github.com/farther-shore/backend-go/internal/wire"
 )
 
-// SubjectKind says which kind of caller made a request.
-type SubjectKind string
-
-const (
-	// SubjectMember is a person in the customer's organization, signed in or
-	// using a personal API key.
-	SubjectMember SubjectKind = "member"
-	// SubjectService is an organization-owned service account.
-	SubjectService SubjectKind = "service"
-)
-
 // Principal is the verified caller behind a request: the customer
 // organization and exactly one subject.
 type Principal struct {
@@ -32,12 +21,12 @@ type Principal struct {
 // service account.
 type Subject struct {
 	Kind SubjectKind
-	// MemberID is the member's stable id. Set when Kind is SubjectMember.
+	// MemberID is the member's stable id. Set when Kind is SubjectKindMember.
 	MemberID string
-	// Via is "session" or "api_key" for a member.
-	Via string
+	// Via is how a member authenticated. Set when Kind is SubjectKindMember.
+	Via MemberVia
 	// ServiceAccountID is the service account's stable id. Set when Kind is
-	// SubjectService.
+	// SubjectKindService.
 	ServiceAccountID string
 	// KeyID is the API key used, when the request was made with one. Always
 	// set for a service account.
@@ -82,7 +71,7 @@ func DecodeContext(header string) (*SignedContext, bool) {
 	if !ok {
 		return nil, false
 	}
-	if version, ok := raw["cv"].(float64); !ok || version != 2 {
+	if version, ok := raw[wire.ClaimVersion].(float64); !ok || version != wire.ClaimFormatVersion {
 		return nil, false
 	}
 	return contextFromClaims(raw), true
@@ -94,22 +83,22 @@ func contextFromClaims(raw map[string]any) *SignedContext {
 		return value
 	}
 	ctx := &SignedContext{
-		Sub:              str("sub"),
-		ClientID:         str("client_id"),
-		Org:              str("org"),
-		BusinessID:       str("businessId"),
-		CompiledPlanID:   str("compiledPlanId"),
-		SubscriptionID:   str("subscriptionId"),
-		SubscriberID:     str("subscriberId"),
-		SubjectKey:       str("subjectKey"),
-		SubjectKind:      SubjectKind(str("subjectKind")),
-		ServiceAccountID: str("serviceAccountId"),
+		Sub:              str(wire.ClaimSub),
+		ClientID:         str(wire.ClaimClientID),
+		Org:              str(wire.ClaimOrg),
+		BusinessID:       str(wire.ClaimBusinessID),
+		CompiledPlanID:   str(wire.ClaimCompiledPlanID),
+		SubscriptionID:   str(wire.ClaimSubscriptionID),
+		SubscriberID:     str(wire.ClaimSubscriberID),
+		SubjectKey:       str(wire.ClaimSubjectKey),
+		SubjectKind:      SubjectKind(str(wire.ClaimSubjectKind)),
+		ServiceAccountID: str(wire.ClaimServiceAccountID),
 		raw:              raw,
 	}
-	if act, ok := raw["act"].(map[string]any); ok {
-		ctx.ActorSub, _ = act["sub"].(string)
+	if act, ok := raw[wire.ClaimAct].(map[string]any); ok {
+		ctx.ActorSub, _ = act[wire.ClaimSub].(string)
 	}
-	if value, present := raw["environmentId"]; present {
+	if value, present := raw[wire.ClaimEnvironmentID]; present {
 		switch id := value.(type) {
 		case nil:
 			ctx.hasEnvironmentID = true
@@ -118,9 +107,9 @@ func contextFromClaims(raw map[string]any) *SignedContext {
 			ctx.EnvironmentID = &id
 		}
 	}
-	ctx.Roles, _ = stringArrayClaim(raw, "roles")
-	ctx.Permissions, _ = stringArrayClaim(raw, "permissions")
-	ctx.UnassignedProductPermissions, _ = stringArrayClaim(raw, "unassignedProductPermissions")
+	ctx.Roles, _ = stringArrayClaim(raw, wire.ClaimRoles)
+	ctx.Permissions, _ = stringArrayClaim(raw, wire.ClaimPermissions)
+	ctx.UnassignedProductPermissions, _ = stringArrayClaim(raw, wire.ClaimUnassignedProductPermissions)
 	return ctx
 }
 
@@ -188,29 +177,30 @@ func PrincipalFromContext(ctx *SignedContext) (*Principal, bool) {
 		return nil, false
 	}
 	raw := ctx.raw
-	sub, okSub := nonEmptyTrimmed(raw["sub"])
-	org, okOrg := nonEmptyTrimmed(raw["org"])
-	_, okBusiness := nonEmptyTrimmed(raw["businessId"])
+	sub, okSub := nonEmptyTrimmed(raw[wire.ClaimSub])
+	org, okOrg := nonEmptyTrimmed(raw[wire.ClaimOrg])
+	_, okBusiness := nonEmptyTrimmed(raw[wire.ClaimBusinessID])
 	if !okSub || !okOrg || !okBusiness {
 		return nil, false
 	}
-	kind, _ := raw["subjectKind"].(string)
-	if kind != string(SubjectMember) && kind != string(SubjectService) {
+	claimedKind, _ := raw[wire.ClaimSubjectKind].(string)
+	kind := SubjectKind(claimedKind)
+	if kind != SubjectKindMember && kind != SubjectKindService {
 		return nil, false
 	}
 	if !validAuthorizationClaims(raw) {
 		return nil, false
 	}
 
-	clientID, hasClientID := raw["client_id"]
+	clientID, hasClientID := raw[wire.ClaimClientID]
 	hasClientID = hasClientID && clientID != nil
-	act, hasAct := raw["act"]
+	act, hasAct := raw[wire.ClaimAct]
 	hasAct = hasAct && act != nil
 	var actSub any
 	hasActSub := false
 	switch actor := act.(type) {
 	case map[string]any:
-		actSub, hasActSub = actor["sub"]
+		actSub, hasActSub = actor[wire.ClaimSub]
 		hasActSub = hasActSub && actSub != nil
 	case string:
 		// A string where the actor object belongs is malformed. It counts as a
@@ -224,8 +214,8 @@ func PrincipalFromContext(ctx *SignedContext) (*Principal, bool) {
 		}
 	}
 
-	if kind == string(SubjectService) {
-		keySource := raw["sub"]
+	if kind == SubjectKindService {
+		keySource := raw[wire.ClaimSub]
 		if hasClientID {
 			keySource = clientID
 		} else if hasActSub {
@@ -241,31 +231,33 @@ func PrincipalFromContext(ctx *SignedContext) (*Principal, bool) {
 			return nil, false
 		}
 		return &Principal{OrgID: org, Subject: Subject{
-			Kind: SubjectMember, MemberID: sub, Via: "api_key", KeyID: keyID,
+			Kind: SubjectKindMember, MemberID: sub, Via: MemberViaAPIKey, KeyID: keyID,
 		}}, true
 	}
 	return &Principal{OrgID: org, Subject: Subject{
-		Kind: SubjectMember, MemberID: sub, Via: "session",
+		Kind: SubjectKindMember, MemberID: sub, Via: MemberViaSession,
 	}}, true
 }
 
 // validAuthorizationClaims reports whether every permission and role claim
 // that is present is well formed.
 func validAuthorizationClaims(raw map[string]any) bool {
-	for _, key := range []string{"permissions", "roles", "deniedPermissions", "unassignedProductPermissions"} {
+	for _, key := range []string{
+		wire.ClaimPermissions, wire.ClaimRoles, wire.ClaimDeniedPermissions, wire.ClaimUnassignedProductPermissions,
+	} {
 		if _, ok := stringArrayClaim(raw, key); !ok {
 			return false
 		}
 	}
-	decision, present := raw["unassignedPermissionDecision"]
-	return !present || decision == "allow" || decision == "deny"
+	decision, present := raw[wire.ClaimUnassignedPermissionDecision]
+	return !present || decision == wire.DecisionAllow || decision == wire.DecisionDeny
 }
 
 // servicePrincipal builds a service account caller. keySource is the claim
 // its key id comes from: the client id, then the actor, then the subject.
 func servicePrincipal(raw map[string]any, org, sub string, keySource any) (*Principal, bool) {
 	serviceAccountID := sub
-	if explicit, present := raw["serviceAccountId"]; present && explicit != nil {
+	if explicit, present := raw[wire.ClaimServiceAccountID]; present && explicit != nil {
 		trimmed, ok := nonEmptyTrimmed(explicit)
 		if !ok || trimmed != sub {
 			return nil, false
@@ -277,6 +269,6 @@ func servicePrincipal(raw map[string]any, org, sub string, keySource any) (*Prin
 		return nil, false
 	}
 	return &Principal{OrgID: org, Subject: Subject{
-		Kind: SubjectService, ServiceAccountID: serviceAccountID, KeyID: keyID,
+		Kind: SubjectKindService, ServiceAccountID: serviceAccountID, KeyID: keyID,
 	}}, true
 }

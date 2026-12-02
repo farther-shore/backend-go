@@ -78,12 +78,9 @@ func RequirePermission(ctx *Context, key string) error {
 	if HasPermission(ctx, key) {
 		return nil
 	}
-	return &Error{
-		Code:               CodePermissionDenied,
-		Status:             http.StatusForbidden,
-		Message:            "missing required permission: " + key,
-		RequiredPermission: key,
-	}
+	refused := newError(ErrorCodePermissionDenied, "missing required permission: %s", key)
+	refused.RequiredPermission = key
+	return refused
 }
 
 // RequireOption configures [RequirePrincipal].
@@ -111,15 +108,15 @@ func RequirePrincipal(ctx *Context, options ...RequireOption) (*Context, error) 
 		option(&opts)
 	}
 	if ctx == nil {
-		return nil, newErrorStatus(CodeContextUnverified, http.StatusUnauthorized,
+		return nil, newError(ErrorCodeContextUnverified,
 			"no verified context on this request: the verifying middleware is not mounted before this handler")
 	}
 	if ctx.Principal == nil {
-		return nil, newErrorStatus(CodePrincipalRequired, http.StatusUnauthorized,
+		return nil, newError(ErrorCodePrincipalRequired,
 			"the request is verified but carries no caller identity")
 	}
 	if ctx.SignedContext == nil {
-		return nil, newErrorStatus(CodeContextUnverified, http.StatusUnauthorized,
+		return nil, newError(ErrorCodeContextUnverified,
 			"the request carries a principal without its signed source claims")
 	}
 	if opts.permission != "" {
@@ -135,8 +132,8 @@ func RequirePrincipal(ctx *Context, options ...RequireOption) (*Context, error) 
 // member_subject_required [*Error] (403) for a service account or a request
 // with no caller.
 func RequireMember(ctx *Context) (Subject, error) {
-	if ctx == nil || ctx.Principal == nil || ctx.Principal.Subject.Kind != SubjectMember {
-		return Subject{}, newErrorStatus(CodeMemberSubjectRequired, http.StatusForbidden,
+	if ctx == nil || ctx.Principal == nil || ctx.Principal.Subject.Kind != SubjectKindMember {
+		return Subject{}, newError(ErrorCodeMemberSubjectRequired,
 			"this operation requires a member subject (a user session or a personal key)")
 	}
 	return ctx.Principal.Subject, nil
@@ -146,28 +143,33 @@ func RequireMember(ctx *Context) (Subject, error) {
 // subject. It returns a service_subject_required [*Error] (403) for a member
 // or a request with no caller.
 func RequireService(ctx *Context) (Subject, error) {
-	if ctx == nil || ctx.Principal == nil || ctx.Principal.Subject.Kind != SubjectService {
-		return Subject{}, newErrorStatus(CodeServiceSubjectRequired, http.StatusForbidden,
+	if ctx == nil || ctx.Principal == nil || ctx.Principal.Subject.Kind != SubjectKindService {
+		return Subject{}, newError(ErrorCodeServiceSubjectRequired,
 			"this operation requires a service subject (an org-owned service-account key)")
 	}
 	return ctx.Principal.Subject, nil
 }
 
 // IsPortalSession reports whether the caller is a member signed in to the
-// portal, as opposed to an API key. It is false when the request carried no
-// caller; use [CredentialKind] to tell those apart.
-func IsPortalSession(ctx *Context) bool { return CredentialKind(ctx) == "portal_session" }
+// business's site, as opposed to using an API key. It is false when the
+// request carried no caller; use [Context.CredentialKind] to tell those
+// apart.
+func IsPortalSession(ctx *Context) bool {
+	kind, ok := ctx.CredentialKind()
+	return ok && kind == CredentialKindPortalSession
+}
 
-// CredentialKind returns how the caller authenticated: "portal_session" for a
-// member signed in to the portal, "api_key" for a personal key or any service
-// account key, or "" when the request carried no caller.
-func CredentialKind(ctx *Context) string {
-	if ctx == nil || ctx.Principal == nil {
-		return ""
+// CredentialKind returns the credential the caller authenticated with:
+// [CredentialKindPortalSession] for a member signed in to the business's
+// site, and [CredentialKindAPIKey] for a personal key or any service account
+// key. ok is false when the request carried no caller.
+func (c *Context) CredentialKind() (kind CredentialKind, ok bool) {
+	if c == nil || c.Principal == nil {
+		return "", false
 	}
-	subject := ctx.Principal.Subject
-	if subject.Kind == SubjectMember && subject.Via == "session" {
-		return "portal_session"
+	subject := c.Principal.Subject
+	if subject.Kind == SubjectKindMember && subject.Via == MemberViaSession {
+		return CredentialKindPortalSession, true
 	}
-	return "api_key"
+	return CredentialKindAPIKey, true
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 
 	backend "github.com/farther-shore/backend-go"
 	"github.com/farther-shore/backend-go/backendtest"
+	"github.com/farther-shore/backend-go/internal/wire"
 )
 
 var caller = backendtest.Member("org_1", "mem_1", "widgets:read")
@@ -60,33 +62,34 @@ func TestVerificationRefusals(t *testing.T) {
 	}{
 		{name: "valid", sign: []backendtest.SignOption{caller}},
 		{name: "valid without a caller"},
-		{name: "path changed", mutate: func(r *http.Request) { r.RequestURI = "/v1/other?a=1" }, code: "bad_signature", status: 401},
-		{name: "query changed", mutate: func(r *http.Request) { r.RequestURI = "/v1/widgets?a=2" }, code: "bad_signature", status: 401},
-		{name: "query reordered", mutate: func(r *http.Request) { r.RequestURI = "/v1/widgets?b=2&a=1" }, code: "bad_signature", status: 401},
-		{name: "method changed", mutate: func(r *http.Request) { r.Method = http.MethodPut }, code: "bad_signature", status: 401},
-		{name: "request id changed", mutate: func(r *http.Request) { r.Header.Set("x-fs-request-id", "req_other") }, code: "bad_signature", status: 401},
+		{name: "path changed", mutate: func(r *http.Request) { r.RequestURI = "/v1/other?a=1" }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "query changed", mutate: func(r *http.Request) { r.RequestURI = "/v1/widgets?a=2" }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "query reordered", mutate: func(r *http.Request) { r.RequestURI = "/v1/widgets?b=2&a=1" }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "method changed", mutate: func(r *http.Request) { r.Method = http.MethodPut }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "request id changed", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderRequestID, "req_other") }, code: string(backend.ErrorCodeBadSignature), status: 401},
 		{name: "caller swapped", sign: []backendtest.SignOption{caller}, mutate: func(r *http.Request) {
 			other := newRequest("GET", "/", "")
 			backendtest.NewPlatform(t).Sign(other, backendtest.Member("org_2", "mem_2", "*"))
-			r.Header.Set("x-fs-context", other.Header.Get("x-fs-context"))
-		}, code: "bad_signature", status: 401},
-		{name: "caller removed", sign: []backendtest.SignOption{caller}, mutate: func(r *http.Request) { r.Header.Del("x-fs-context") }, code: "bad_signature", status: 401},
-		{name: "signature garbled", mutate: func(r *http.Request) { r.Header.Set("x-fs-signature", "!!!") }, code: "malformed_signature", status: 401},
+			r.Header.Set(wire.HeaderContext, other.Header.Get(wire.HeaderContext))
+		}, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "caller removed", sign: []backendtest.SignOption{caller}, mutate: func(r *http.Request) { r.Header.Del(wire.HeaderContext) }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "signature garbled", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderSignature, "!!!") }, code: string(backend.ErrorCodeMalformedSignature), status: 401},
 		{name: "signature from another key", mutate: func(r *http.Request) {
 			other := newRequest("POST", "/v1/widgets?a=1&b=2", `{"n":1}`)
-			backendtest.NewPlatform(t).Sign(other, backendtest.RequestID(r.Header.Get("x-fs-request-id")))
-			r.Header.Set("x-fs-signature", other.Header.Get("x-fs-signature"))
-		}, code: "bad_signature", status: 401},
-		{name: "unknown key id", mutate: func(r *http.Request) { r.Header.Set("x-fs-key-id", "other-key") }, code: "unknown_key_id", status: 401},
-		{name: "environment header missing", mutate: func(r *http.Request) { r.Header.Del("x-fs-environment-id") }, code: "malformed_signature", status: 401},
-		{name: "timestamp not a number", mutate: func(r *http.Request) { r.Header.Set("x-fs-timestamp", "soon") }, code: "malformed_signature", status: 401},
-		{name: "signed six minutes ago", sign: []backendtest.SignOption{backendtest.At(now.Add(-6 * time.Minute))}, code: "expired_signature", status: 401},
-		{name: "signed six minutes ahead", sign: []backendtest.SignOption{backendtest.At(now.Add(6 * time.Minute))}, code: "expired_signature", status: 401},
-		{name: "just past the window", sign: []backendtest.SignOption{backendtest.At(now.Add(-303 * time.Second))}, code: "clock_skew", status: 401},
+			backendtest.NewPlatform(t).Sign(other, backendtest.RequestID(r.Header.Get(wire.HeaderRequestID)))
+			r.Header.Set(wire.HeaderSignature, other.Header.Get(wire.HeaderSignature))
+		}, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "unknown key id", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderKeyID, "other-key") }, code: string(backend.ErrorCodeUnknownKeyID), status: 401},
+		{name: "environment header missing", mutate: func(r *http.Request) { r.Header.Del(wire.HeaderEnvironmentID) }, code: string(backend.ErrorCodeMalformedSignature), status: 401},
+		{name: "timestamp not a number", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderTimestamp, "soon") }, code: string(backend.ErrorCodeMalformedSignature), status: 401},
+		{name: "signed six minutes ago", sign: []backendtest.SignOption{backendtest.At(now.Add(-6 * time.Minute))}, code: string(backend.ErrorCodeExpiredSignature), status: 401},
+		{name: "signed six minutes ahead", sign: []backendtest.SignOption{backendtest.At(now.Add(6 * time.Minute))}, code: string(backend.ErrorCodeExpiredSignature), status: 401},
+		{name: "just past the window", sign: []backendtest.SignOption{backendtest.At(now.Add(-303 * time.Second))}, code: string(backend.ErrorCodeClockSkew), status: 401},
 		{name: "inside the window", sign: []backendtest.SignOption{backendtest.At(now.Add(-290 * time.Second))}},
-		{name: "another business", mutate: func(r *http.Request) { r.Header.Set("x-fs-business-id", "biz_other") }, code: "route_mismatch", status: 401},
-		{name: "another backend", mutate: func(r *http.Request) { r.Header.Set("x-fs-backend-id", "be_other") }, code: "route_mismatch", status: 401},
-		{name: "route not served", sign: []backendtest.SignOption{backendtest.Route("route_new")}, code: "route_unknown", status: 403},
+		{name: "another business", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderBusinessID, "biz_other") }, code: string(backend.ErrorCodeRouteMismatch), status: 401},
+		{name: "another backend", sign: []backendtest.SignOption{backendtest.Backend("be_other")}, code: string(backend.ErrorCodeRouteMismatch), status: 401},
+		{name: "backend id changed after signing", mutate: func(r *http.Request) { r.Header.Set(wire.HeaderBackendID, "be_other") }, code: string(backend.ErrorCodeBadSignature), status: 401},
+		{name: "route not served", sign: []backendtest.SignOption{backendtest.Route("route_new")}, code: string(backend.ErrorCodeRouteUnknown), status: 403},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,7 +122,7 @@ func TestPathIsVerifiedAsSentNotAsDecoded(t *testing.T) {
 	platform.Sign(signed)
 	decoded := newRequest("GET", "/v1/files/a/b", "")
 	decoded.Header = signed.Header.Clone()
-	if code, _ := verify(t, fs, decoded); code != "bad_signature" {
+	if code, _ := verify(t, fs, decoded); code != string(backend.ErrorCodeBadSignature) {
 		t.Errorf("a decoded path verified against the encoded path's signature: %q", code)
 	}
 }
@@ -128,7 +131,7 @@ func TestUnsignedRequestBodyIsNotRead(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
 	body := &countingReader{Reader: strings.NewReader(strings.Repeat("x", 1<<20))}
 	req := httptest.NewRequest("POST", "/v1/widgets", body)
-	if code, _ := verify(t, platform.Client(), req); code != "missing_signature" {
+	if code, _ := verify(t, platform.Client(), req); code != string(backend.ErrorCodeMissingSignature) {
 		t.Fatalf("code = %q", code)
 	}
 	if body.read != 0 {
@@ -150,7 +153,7 @@ func (r *countingReader) Read(p []byte) (int, error) {
 func TestReadBodyStopsAtTheCeiling(t *testing.T) {
 	isTooLarge := func(err error) bool {
 		var refused *backend.Error
-		return errors.As(err, &refused) && refused.Code == backend.CodeBodyTooLarge && refused.Status == 413
+		return errors.As(err, &refused) && refused.Code == backend.ErrorCodeBodyTooLarge && refused.Status == 413
 	}
 
 	declared := &countingReader{Reader: strings.NewReader("small")}
@@ -268,7 +271,7 @@ func TestUsageAfterTheResponseIsDeliveredOnceAndRetried(t *testing.T) {
 	if got.Usage["tokens"]["input"] != 3 || got.Usage["tokens"]["output"] != 4 || got.UnitsConsumed["credits"] != "2.25" {
 		t.Errorf("report = %+v", got)
 	}
-	if got.SubscriptionID != "sub_test" || got.RequestID != req.Header.Get("x-fs-request-id") && got.RequestID == "" {
+	if got.SubscriptionID != "sub_test" || got.RequestID != req.Header.Get(wire.HeaderRequestID) && got.RequestID == "" {
 		t.Errorf("report identity = %+v", got)
 	}
 	if _, ok := backendtest.HeaderUsage(recorder.Header()); ok {
@@ -341,6 +344,36 @@ func TestStreamMeter(t *testing.T) {
 	}
 }
 
+func TestARefusedStreamMeterAddChangesNothing(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	req := newRequest("GET", "/v1/stream", "")
+	platform.Sign(req, caller)
+	fs.Handler(func(c *backend.Context, w http.ResponseWriter, r *http.Request) error {
+		meter := c.MeterStream()
+		w.WriteHeader(http.StatusOK)
+		first := backend.Usage{Meter: "tokens", Values: map[string]int64{"output": 1}, UnitsConsumed: map[string]string{"credits": "999999999"}}
+		if err := meter.Add(first); err != nil {
+			t.Error(err)
+		}
+		// The unit total would pass the 9-digit limit, so the whole Add is refused.
+		second := backend.Usage{Meter: "tokens", Values: map[string]int64{"output": 5}, UnitsConsumed: map[string]string{"credits": "1"}}
+		var refused *backend.UsageError
+		if err := meter.Add(second); !errors.As(err, &refused) || refused.Code != backend.ErrorCodeInvalidUnitsConsumed {
+			t.Errorf("err = %v, want invalid_units_consumed", err)
+		}
+		return nil
+	}).ServeHTTP(httptest.NewRecorder(), req)
+
+	if err := fs.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reports := platform.Reports()
+	if len(reports) != 1 || reports[0].Usage["tokens"]["output"] != 1 || reports[0].UnitsConsumed["credits"] != "999999999" {
+		t.Fatalf("reports = %+v", reports)
+	}
+}
+
 func TestStreamMeterEndedBeforeTheResponseUsesHeaders(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
 	fs := platform.Client()
@@ -363,14 +396,14 @@ func TestStreamMeterEndedBeforeTheResponseUsesHeaders(t *testing.T) {
 
 func TestRequireHelpers(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
-	code := func(err error) backend.Code {
+	code := func(err error) backend.ErrorCode {
 		var refused *backend.Error
 		if errors.As(err, &refused) {
 			return refused.Code
 		}
 		return ""
 	}
-	if _, err := backend.RequirePrincipal(nil); code(err) != backend.CodeContextUnverified {
+	if _, err := backend.RequirePrincipal(nil); code(err) != backend.ErrorCodeContextUnverified {
 		t.Errorf("nil context: %v", err)
 	}
 	check := func(option backendtest.SignOption, fn func(*backend.Context)) {
@@ -388,19 +421,24 @@ func TestRequireHelpers(t *testing.T) {
 		}
 	}
 	check(backendtest.Member("org_1", "mem_1", "widgets:*"), func(c *backend.Context) {
-		if member, err := backend.RequireMember(c); err != nil || member.MemberID != "mem_1" || member.Via != "session" {
+		if member, err := backend.RequireMember(c); err != nil || member.MemberID != "mem_1" || member.Via != backend.MemberViaSession {
 			t.Errorf("RequireMember = %+v, %v", member, err)
 		}
-		if _, err := backend.RequireService(c); code(err) != backend.CodeServiceSubjectRequired {
+		if _, err := backend.RequireService(c); code(err) != backend.ErrorCodeServiceSubjectRequired {
 			t.Errorf("RequireService on a member: %v", err)
 		}
 		if err := backend.RequirePermission(c, "widgets:write"); err != nil {
 			t.Errorf("widgets:* does not grant widgets:write: %v", err)
 		}
-		if err := backend.RequirePermission(c, "billing:read"); code(err) != backend.CodePermissionDenied {
+		if err := backend.RequirePermission(c, "billing:read"); code(err) != backend.ErrorCodePermissionDenied {
 			t.Errorf("billing:read: %v", err)
 		}
-		if backend.CredentialKind(c) != "portal_session" || c.Principal.OrgID != "org_1" {
+		denied := backend.RequirePermission(c, "billing:read")
+		if !errors.Is(denied, &backend.Error{Code: backend.ErrorCodePermissionDenied}) ||
+			errors.Is(denied, &backend.Error{Code: backend.ErrorCodePrincipalRequired}) {
+			t.Errorf("errors.Is does not match a permission_denied error by its code: %v", denied)
+		}
+		if kind, ok := c.CredentialKind(); !ok || kind != backend.CredentialKindPortalSession || c.Principal.OrgID != "org_1" {
 			t.Errorf("principal = %+v", c.Principal)
 		}
 		if !c.Environment.IsProduction {
@@ -412,20 +450,20 @@ func TestRequireHelpers(t *testing.T) {
 		if err != nil || service.ServiceAccountID != "svc_1" || service.KeyID != "key_1" {
 			t.Errorf("RequireService = %+v, %v", service, err)
 		}
-		if _, err := backend.RequireMember(c); code(err) != backend.CodeMemberSubjectRequired {
+		if _, err := backend.RequireMember(c); code(err) != backend.ErrorCodeMemberSubjectRequired {
 			t.Errorf("RequireMember on a service account: %v", err)
 		}
-		if backend.CredentialKind(c) != "api_key" {
-			t.Errorf("CredentialKind = %q", backend.CredentialKind(c))
+		if kind, ok := c.CredentialKind(); !ok || kind != backend.CredentialKindAPIKey {
+			t.Errorf("CredentialKind = %q, %v", kind, ok)
 		}
 	})
 }
 
 func TestNewRequiresAValidSecretKey(t *testing.T) {
 	t.Setenv(backend.SecretKeyEnv, "")
-	for key, want := range map[string]backend.Code{
-		"":              backend.CodeMissingToken,
-		"sk_live_wrong": backend.CodeInvalidToken,
+	for key, want := range map[string]backend.ErrorCode{
+		"":              backend.ErrorCodeMissingToken,
+		"sk_live_wrong": backend.ErrorCodeInvalidToken,
 	} {
 		_, err := backend.New(backend.WithSecretKey(key))
 		var refused *backend.Error
@@ -437,6 +475,13 @@ func TestNewRequiresAValidSecretKey(t *testing.T) {
 	if _, err := backend.New(); err != nil {
 		t.Errorf("New did not read the environment: %v", err)
 	}
+	// An explicitly empty key (an unset config value, say) is refused; it is
+	// never replaced by whatever key the environment happens to hold.
+	_, err := backend.New(backend.WithSecretKey(""))
+	var refused *backend.Error
+	if !errors.As(err, &refused) || refused.Code != backend.ErrorCodeMissingToken {
+		t.Errorf("New(WithSecretKey(\"\")) with a key in the environment: %v, want %s", err, backend.ErrorCodeMissingToken)
+	}
 }
 
 func TestReadyFailsFastOnARejectedKey(t *testing.T) {
@@ -446,7 +491,7 @@ func TestReadyFailsFastOnARejectedKey(t *testing.T) {
 	}
 	err := platform.Client(backend.WithSecretKey("fsrt_test_unknown")).Ready(context.Background())
 	var refused *backend.Error
-	if !errors.As(err, &refused) || refused.Code != backend.CodeInvalidToken {
+	if !errors.As(err, &refused) || refused.Code != backend.ErrorCodeInvalidToken {
 		t.Errorf("Ready with an unknown key: %v", err)
 	}
 }
@@ -510,7 +555,7 @@ func TestAnUnavailableNonceStoreRefusesRequests(t *testing.T) {
 	req := newRequest("GET", "/", "")
 	platform.Sign(req)
 	fs := platform.Client(backend.WithNonceStore(failingNonceStore{}))
-	if code, _ := verify(t, fs, req); code != "replayed_nonce" {
+	if code, _ := verify(t, fs, req); code != string(backend.ErrorCodeReplayedNonce) {
 		t.Errorf("code = %q", code)
 	}
 }
@@ -529,10 +574,10 @@ func TestEnvironments(t *testing.T) {
 		{name: "a preview environment with a caller", platform: []backendtest.PlatformOption{preview},
 			sign: []backendtest.SignOption{caller, backendtest.Environment("env_preview")}},
 		{name: "an environment the business does not have",
-			sign: []backendtest.SignOption{backendtest.Environment("env_gone")}, code: "environment_unknown"},
+			sign: []backendtest.SignOption{backendtest.Environment("env_gone")}, code: string(backend.ErrorCodeEnvironmentUnknown)},
 		{name: "a preview environment on a production-only key",
 			platform: []backendtest.PlatformOption{preview, backendtest.ProductionOnly()},
-			sign:     []backendtest.SignOption{backendtest.Environment("env_preview")}, code: "environment_mismatch"},
+			sign:     []backendtest.SignOption{backendtest.Environment("env_preview")}, code: string(backend.ErrorCodeEnvironmentMismatch)},
 		{name: "production on a production-only key", platform: []backendtest.PlatformOption{backendtest.ProductionOnly()}},
 	}
 	for _, tc := range cases {
@@ -559,7 +604,7 @@ func TestEnvironments(t *testing.T) {
 			if seen.Environment.IsProduction == wantPreview {
 				t.Errorf("environment = %+v", seen.Environment)
 			}
-			if wantPreview && (seen.Environment.ID == nil || *seen.Environment.ID != "env_preview" || seen.Environment.Kind != "preview") {
+			if wantPreview && (seen.Environment.ID == nil || *seen.Environment.ID != "env_preview" || seen.Environment.Kind != backend.EnvironmentKindPreview) {
 				t.Errorf("environment = %+v", seen.Environment)
 			}
 		})
@@ -648,7 +693,7 @@ func TestConcurrentRequestsAreEachAcceptedOnce(t *testing.T) {
 				switch code, _ := verify(t, fs, req); code {
 				case "":
 					accepted.Add(1)
-				case "replayed_nonce":
+				case string(backend.ErrorCodeReplayedNonce):
 					replayed.Add(1)
 				default:
 					t.Errorf("unexpected refusal %q", code)
@@ -671,12 +716,12 @@ func TestUnsignedRequestsNeverReachThePlatform(t *testing.T) {
 	}))
 	defer unreachable.Close()
 	fs, err := backend.New(backend.WithSecretKey("fsrt_test_x"), backend.WithAPIURL(unreachable.URL),
-		backend.WithLogger(func(string, ...any) {}))
+		backend.WithLogger(discard))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 50 {
-		if code, status := verify(t, fs, newRequest("POST", "/v1/widgets", `{}`)); code != "missing_signature" || status != 401 {
+		if code, status := verify(t, fs, newRequest("POST", "/v1/widgets", `{}`)); code != string(backend.ErrorCodeMissingSignature) || status != 401 {
 			t.Fatalf("got %q (%d)", code, status)
 		}
 	}
@@ -852,9 +897,9 @@ func TestRequestsThatCannotVerifyAreRefusedWithoutReadingTheirBody(t *testing.T)
 		mutate func(*http.Request)
 		code   string
 	}{
-		"a required header is missing":  {func(r *http.Request) { r.Header.Del("x-fs-key-id") }, "malformed_signature"},
-		"the timestamp is stale":        {func(r *http.Request) { r.Header.Set("x-fs-timestamp", "1000000000") }, "expired_signature"},
-		"the timestamp is not a number": {func(r *http.Request) { r.Header.Set("x-fs-timestamp", "soon") }, "malformed_signature"},
+		"a required header is missing":  {func(r *http.Request) { r.Header.Del(wire.HeaderKeyID) }, string(backend.ErrorCodeMalformedSignature)},
+		"the timestamp is stale":        {func(r *http.Request) { r.Header.Set(wire.HeaderTimestamp, "1000000000") }, string(backend.ErrorCodeExpiredSignature)},
+		"the timestamp is not a number": {func(r *http.Request) { r.Header.Set(wire.HeaderTimestamp, "soon") }, string(backend.ErrorCodeMalformedSignature)},
 	} {
 		signed := newRequest("POST", "/v1/widgets", "x")
 		platform.Sign(signed)
@@ -879,14 +924,14 @@ func TestUnsignedWebhooksNeverReachThePlatform(t *testing.T) {
 	}))
 	defer counting.Close()
 	fs, err := backend.New(backend.WithSecretKey("fsrt_test_x"), backend.WithAPIURL(counting.URL),
-		backend.WithLogger(func(string, ...any) {}))
+		backend.WithLogger(discard))
 	if err != nil {
 		t.Fatal(err)
 	}
 	recorder := httptest.NewRecorder()
 	fs.Middleware(http.NotFoundHandler()).ServeHTTP(recorder,
 		httptest.NewRequest("POST", backend.WebhookPath, strings.NewReader(`{}`)))
-	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "missing_headers") {
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), string(backend.WebhookVerificationReasonMissingHeaders)) {
 		t.Errorf("got %d %s", recorder.Code, recorder.Body)
 	}
 	if calls.Load() != 0 {
@@ -894,11 +939,11 @@ func TestUnsignedWebhooksNeverReachThePlatform(t *testing.T) {
 	}
 
 	// Headers that are present but cannot be valid are refused as cheaply.
-	for timestamp, want := range map[string]string{"1": "timestamp_out_of_tolerance", "soon": "invalid_timestamp"} {
+	for timestamp, want := range map[string]string{"1": string(backend.WebhookVerificationReasonTimestampOutOfTolerance), "soon": string(backend.WebhookVerificationReasonInvalidTimestamp)} {
 		stale := httptest.NewRequest("POST", backend.WebhookPath, strings.NewReader(`{}`))
-		stale.Header.Set("webhook-id", "evt_1")
-		stale.Header.Set("webhook-timestamp", timestamp)
-		stale.Header.Set("webhook-signature", "v1,AAAA")
+		stale.Header.Set(wire.HeaderWebhookID, "evt_1")
+		stale.Header.Set(wire.HeaderWebhookTimestamp, timestamp)
+		stale.Header.Set(wire.HeaderWebhookSignature, "v1,AAAA")
 		recorder = httptest.NewRecorder()
 		fs.Middleware(http.NotFoundHandler()).ServeHTTP(recorder, stale)
 		if recorder.Code != http.StatusUnauthorized || !strings.Contains(recorder.Body.String(), want) {
@@ -929,7 +974,7 @@ func TestRetriedDeliveryIsRecordedOnce(t *testing.T) {
 		return res, err
 	})
 	fs := platform.Client(backend.WithHTTPClient(&http.Client{Transport: transport}),
-		backend.WithLogger(func(string, ...any) { complaints.Add(1) }))
+		backend.WithLogger(slog.New(countingHandler{&complaints})))
 	handler := fs.Handler(func(c *backend.Context, w http.ResponseWriter, r *http.Request) error {
 		w.WriteHeader(http.StatusOK)
 		_, err := c.Report(r.Context(), backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}})
@@ -949,6 +994,133 @@ func TestRetriedDeliveryIsRecordedOnce(t *testing.T) {
 	}
 }
 
+// discard is a logger that drops every record.
+var discard = slog.New(slog.DiscardHandler)
+
+// countingHandler counts the records logged through it.
+type countingHandler struct{ count *atomic.Int64 }
+
+func (h countingHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h countingHandler) Handle(context.Context, slog.Record) error {
+	h.count.Add(1)
+	return nil
+}
+
+func (h countingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h countingHandler) WithGroup(string) slog.Handler { return h }
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A key's backend ids can grow while the process runs (a new preview
+// deployment bound to the same origin). The gateway signs requests for the new
+// id at once, so an unknown id triggers one rate-limited refresh, and only
+// after the signature has verified.
+func TestBackendAddedAfterStartupIsAcceptedAfterOneRefresh(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	warm := newRequest("POST", "/", "")
+	platform.Sign(warm)
+	if code, _ := verify(t, fs, warm); code != "" {
+		t.Fatalf("warm-up request refused: %s", code)
+	}
+	if got := platform.Bootstraps(); got != 1 {
+		t.Fatalf("bootstraps after warm-up = %d, want 1", got)
+	}
+
+	platform.AddBackend("be_preview")
+	req := newRequest("POST", "/", "")
+	platform.Sign(req, backendtest.Backend("be_preview"))
+	if code, status := verify(t, fs, req); code != "" {
+		t.Fatalf("new backend refused: %s (%d)", code, status)
+	}
+	if got := platform.Bootstraps(); got != 2 {
+		t.Fatalf("bootstraps = %d, want 2 (one refresh)", got)
+	}
+}
+
+func TestUnknownBackendWithABadSignatureNeverRefreshes(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	warm := newRequest("POST", "/", "")
+	platform.Sign(warm)
+	verify(t, fs, warm)
+	platform.AddBackend("be_preview")
+	before := platform.Bootstraps()
+
+	req := newRequest("POST", "/", "")
+	platform.Sign(req, backendtest.Backend("be_preview"))
+	req.Header.Set("x-fs-request-id", "req_tampered")
+	if code, _ := verify(t, fs, req); code != "bad_signature" {
+		t.Fatalf("code = %q, want bad_signature", code)
+	}
+	if got := platform.Bootstraps(); got != before {
+		t.Fatalf("bootstraps = %d, want %d: an unverified request refreshed", got, before)
+	}
+}
+
+func TestUnknownBackendRefreshesAreRateLimited(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	warm := newRequest("POST", "/", "")
+	platform.Sign(warm)
+	verify(t, fs, warm)
+	before := platform.Bootstraps()
+
+	for i := 0; i < 20; i++ {
+		req := newRequest("POST", "/", "")
+		platform.Sign(req, backendtest.Backend("be_flood"))
+		if code, _ := verify(t, fs, req); code != "route_mismatch" {
+			t.Fatalf("request %d: code = %q, want route_mismatch", i, code)
+		}
+	}
+	if got := platform.Bootstraps() - before; got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+}
+
+func TestUnknownBackendAndRouteShareOneRefresh(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	warm := newRequest("POST", "/", "")
+	platform.Sign(warm)
+	verify(t, fs, warm)
+	before := platform.Bootstraps()
+
+	platform.AddBackend("be_preview")
+	req := newRequest("POST", "/", "")
+	platform.Sign(req, backendtest.Backend("be_preview"), backendtest.Route("route_new"))
+	if code, _ := verify(t, fs, req); code != "route_unknown" {
+		t.Fatalf("code = %q, want route_unknown", code)
+	}
+	if got := platform.Bootstraps() - before; got != 1 {
+		t.Fatalf("refreshes = %d, want 1 shared refresh", got)
+	}
+}
+
+// A later gate reads the refresh this request already made, even when its own
+// rate-limit slot is spent: the backend gate's refresh found the new route too.
+func TestLaterGateReusesTheRequestsRefreshWhenItsSlotIsSpent(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	early := newRequest("POST", "/", "")
+	platform.Sign(early, backendtest.Route("route_new"))
+	if code, _ := verify(t, fs, early); code != "route_unknown" {
+		t.Fatalf("early code = %q, want route_unknown", code)
+	}
+	before := platform.Bootstraps()
+
+	platform.AddBackend("be_preview")
+	platform.AddRoute("route_new")
+	req := newRequest("POST", "/", "")
+	platform.Sign(req, backendtest.Backend("be_preview"), backendtest.Route("route_new"))
+	if code, _ := verify(t, fs, req); code != "" {
+		t.Fatalf("code = %q, want the request accepted", code)
+	}
+	if got := platform.Bootstraps() - before; got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+}

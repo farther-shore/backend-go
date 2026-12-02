@@ -1,7 +1,5 @@
 package backend
 
-import "net/http"
-
 // EnvironmentSelector names environments for [WithEnvironments]. Create one
 // with [Production], [Preview] or [AllPreviews].
 type EnvironmentSelector struct {
@@ -44,7 +42,7 @@ func (s EnvironmentSelector) selects(label EnvironmentLabel) bool {
 
 // WithEnvironments limits the client to the selected environments. A request
 // or webhook for any other environment is refused with
-// [CodeEnvironmentMismatch], as one outside the secret key's own scope is.
+// [ErrorCodeEnvironmentMismatch], as one outside the secret key's own scope is.
 //
 // Without this option the client serves every environment its secret key
 // serves. The option can only narrow that: it never lets through an
@@ -59,17 +57,17 @@ func (s EnvironmentSelector) selects(label EnvironmentLabel) bool {
 func WithEnvironments(selectors ...EnvironmentSelector) Option {
 	return func(c *Client) {
 		if len(selectors) == 0 {
-			c.configErr = newErrorStatus(CodeInvalidConfiguration, http.StatusInternalServerError, "WithEnvironments needs at least one environment")
+			c.configErr = newError(ErrorCodeInvalidConfiguration, "WithEnvironments needs at least one environment")
 			return
 		}
 		for _, selector := range selectors {
 			switch {
 			case selector.kind == 0:
-				c.configErr = newErrorStatus(CodeInvalidConfiguration, http.StatusInternalServerError,
+				c.configErr = newError(ErrorCodeInvalidConfiguration,
 					"WithEnvironments was given an empty selector; use Production, Preview or AllPreviews")
 				return
 			case selector.kind == selectPreview && selector.name == "":
-				c.configErr = newErrorStatus(CodeInvalidConfiguration, http.StatusInternalServerError, "Preview needs the environment's slug or id")
+				c.configErr = newError(ErrorCodeInvalidConfiguration, "Preview needs the environment's slug or id")
 				return
 			}
 		}
