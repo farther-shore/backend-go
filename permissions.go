@@ -2,7 +2,6 @@ package backend
 
 import (
 	"net/http"
-	"slices"
 	"strings"
 )
 
@@ -18,34 +17,32 @@ const wildcard = "*"
 // PermissionSatisfies reports whether the granted permissions satisfy the
 // required one: by the global "*" grant, by the exact key, or by
 // "<subject>:*". A required "<subject>:*" is satisfied by any grant on that
-// subject.
+// subject. Malformed requirements are denied and malformed grants are ignored.
 //
 // This is the pure rule. Use [HasPermission] to check a request: it also
 // denies a request that has no permission set at all.
 func PermissionSatisfies(required string, granted []string) bool {
-	if slices.Contains(granted, wildcard) || slices.Contains(granted, required) {
-		return true
-	}
-	idx := strings.Index(required, ":")
-	if idx <= 0 || idx >= len(required)-1 {
+	subject, verb, valid := permissionParts(required)
+	if required != wildcard && !valid {
 		return false
 	}
-	subject := required[:idx]
-	// A literal "*" subject never takes the subject-wildcard rule: only the
-	// bare "*" grant is global.
-	if subject == wildcard {
-		return false
-	}
-	if slices.Contains(granted, subject+":"+wildcard) {
-		return true
-	}
-	if required[idx+1:] == wildcard {
-		prefix := subject + ":"
-		return slices.ContainsFunc(granted, func(permission string) bool {
-			return strings.HasPrefix(permission, prefix)
-		})
+	for _, grant := range granted {
+		if grant == wildcard {
+			return true
+		}
+		grantSubject, grantVerb, grantValid := permissionParts(grant)
+		if grantValid && valid && grantSubject == subject &&
+			(verb == wildcard || grantVerb == wildcard || grantVerb == verb) {
+			return true
+		}
 	}
 	return false
+}
+
+// permissionParts reads the first colon as the subject/verb separator.
+func permissionParts(token string) (subject, verb string, valid bool) {
+	subject, verb, found := strings.Cut(token, ":")
+	return subject, verb, found && subject != "" && subject != wildcard && verb != ""
 }
 
 // RoutePermission returns the conventional permission for a subject and an

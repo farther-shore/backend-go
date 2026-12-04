@@ -60,3 +60,20 @@ func TestPermissionChecksFailClosed(t *testing.T) {
 		t.Error("a default permission was granted to a request with no permission set")
 	}
 }
+
+func TestMalformedPermissionsAreInert(t *testing.T) {
+	for _, token := range []string{"", "reports", ":read", "reports:", "*:read", "*:*"} {
+		if PermissionSatisfies(token, []string{"*", token}) {
+			t.Errorf("malformed requirement %q was allowed", token)
+		}
+		if PermissionSatisfies("reports:*", []string{token}) {
+			t.Errorf("malformed grant %q satisfied a subject wildcard", token)
+		}
+	}
+	if !PermissionSatisfies("reports:*", []string{"reports:read:detail"}) {
+		t.Error("a multi-colon verb did not satisfy its subject wildcard")
+	}
+	if PermissionSatisfies("reports:read:detail", []string{"reports:read"}) {
+		t.Error("a partial verb matched a multi-colon verb")
+	}
+}

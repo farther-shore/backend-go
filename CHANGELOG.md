@@ -6,6 +6,12 @@ break the API, and every break is listed here.
 
 ## Unreleased
 
+## 0.3.1
+
+### Fixed
+
+- A malformed permission token now means nothing: a requirement such as `a:` (empty verb), `*:read` (starred subject) or the empty string is denied, and a malformed or non-string grant satisfies nothing. The same rule now holds in every SDK.
+
 ## 0.3.0
 
 The Go SDK now shares one vocabulary with the Node, Python and Rust SDKs: the
