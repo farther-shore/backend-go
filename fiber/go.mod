@@ -3,7 +3,7 @@ module github.com/farther-shore/backend-go/fiber
 go 1.26.0
 
 require (
-	github.com/farther-shore/backend-go v0.3.1
+	github.com/farther-shore/backend-go v0.3.2
 	github.com/gofiber/fiber/v3 v3.7.0
 )
 
