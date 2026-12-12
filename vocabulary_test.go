@@ -19,6 +19,10 @@ import (
 // packages/backend/conformance/vocabulary.json, written by
 // scripts/sync-go-sdk-testdata.mjs.
 type vocabulary struct {
+	AnalyticsLimits     map[string]map[string]int `json:"analyticsLimits"`
+	AnalyticsErrorCodes map[string]struct {
+		Values map[string]string `json:"values"`
+	} `json:"analyticsErrorCodes"`
 	ErrorCodes map[string]struct {
 		Codes map[string]*int `json:"codes"`
 	} `json:"errorCodes"`
@@ -58,6 +62,7 @@ func declaredConstants(t *testing.T) map[string]map[string]string {
 		t.Fatal(err)
 	}
 	declared := map[string]map[string]string{}
+	values := map[string]string{}
 	for _, declaration := range file.Decls {
 		group, ok := declaration.(*ast.GenDecl)
 		if !ok || group.Tok != token.CONST {
@@ -70,14 +75,35 @@ func declaredConstants(t *testing.T) map[string]map[string]string {
 				continue
 			}
 			for i, name := range value.Names {
-				literal, ok := value.Values[i].(*ast.BasicLit)
-				if !ok || literal.Kind != token.STRING {
-					t.Fatalf("%s is not a string literal", name.Name)
+				var text string
+				switch expr := value.Values[i].(type) {
+				case *ast.BasicLit:
+					if expr.Kind != token.STRING {
+						t.Fatalf("%s is not a string literal", name.Name)
+					}
+					text, err = strconv.Unquote(expr.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+				case *ast.CallExpr:
+					// cost errors reuse the existing event wire codes through typed conversions.
+					conversion, ok := expr.Fun.(*ast.Ident)
+					if !ok || conversion.Name != typeName.Name || len(expr.Args) != 1 {
+						t.Fatalf("%s is not a typed wire constant", name.Name)
+					}
+					ref, ok := expr.Args[0].(*ast.Ident)
+					if !ok {
+						t.Fatalf("%s must reference a wire constant", name.Name)
+					}
+					var found bool
+					text, found = values[ref.Name]
+					if !found {
+						t.Fatalf("%s references unknown wire constant %s", name.Name, ref.Name)
+					}
+				default:
+					t.Fatalf("%s is not a wire constant", name.Name)
 				}
-				text, err := strconv.Unquote(literal.Value)
-				if err != nil {
-					t.Fatal(err)
-				}
+				values[name.Name] = text
 				if declared[typeName.Name] == nil {
 					declared[typeName.Name] = map[string]string{}
 				}
@@ -142,6 +168,11 @@ func TestVocabularyMatchesTheSharedFile(t *testing.T) {
 			continue
 		}
 		checkSet(t, set, declared[set], section.Values)
+	}
+	for name, section := range v.AnalyticsErrorCodes {
+		privateName := strings.ToLower(name[:1]) + name[1:]
+		checkSet(t, privateName, declared[privateName], section.Values)
+		delete(declared, privateName)
 	}
 	for typeName := range declared {
 		if _, isSet := v.ValueSets[typeName]; !isSet && typeName != "ErrorCode" {

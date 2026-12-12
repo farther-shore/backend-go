@@ -4,7 +4,12 @@ All notable changes to this module. It follows
 [semantic versioning](https://semver.org); below `v1.0.0` a minor release may
 break the API, and every break is listed here.
 
-## Unreleased
+## [Unreleased]
+
+## [0.4.0] - 2026-12-11
+
+- Escape the entire response-metering payload to ASCII before signing its exact
+  header bytes, preserving Unicode request paths.
 
 ## 0.3.2
 

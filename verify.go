@@ -356,7 +356,7 @@ func (v *verifier) checkBackend(backendID string, acquire func(string) bool, ref
 		fresh, err := refresh()
 		switch {
 		case err != nil:
-			v.warn(fmt.Sprintf("bootstrap refresh failed while resolving backend %q: %v", backendID, err))
+			safeWarn(v.warn, fmt.Sprintf("bootstrap refresh failed while resolving backend %q: %v", backendID, err))
 		case fresh != nil && fresh.backendSet[backendID]:
 			return nil
 		}
@@ -385,7 +385,7 @@ func (v *verifier) checkRoute(routeID, policyVersion string, acquire func(string
 		fresh, err := refresh()
 		switch {
 		case err != nil:
-			v.warn(fmt.Sprintf("route-set refresh failed while resolving route %q: %v", routeID, err))
+			safeWarn(v.warn, fmt.Sprintf("route-set refresh failed while resolving route %q: %v", routeID, err))
 		case fresh != nil:
 			known = fresh.routeSet
 		}
@@ -397,7 +397,7 @@ func (v *verifier) checkRoute(routeID, policyVersion string, acquire func(string
 	if seconds, ok := v.age(); ok {
 		age = strconv.Itoa(int(seconds+0.5)) + "s"
 	}
-	v.warn(fmt.Sprintf("signed route-id %q is not served by this backend (signed policyVersion=%s, cached policyVersion=%s, bootstrap age=%s)",
+	safeWarn(v.warn, fmt.Sprintf("signed route-id %q is not served by this backend (signed policyVersion=%s, cached policyVersion=%s, bootstrap age=%s)",
 		routeID, orDefault(policyVersion, "<none>"), orDefault(v.policyVersion, "<unknown>"), age))
 	refused := newError(ErrorCodeRouteUnknown, "signed route-id %q is not served by this backend", routeID)
 	refused.Details = map[string]string{wire.FieldRouteID: routeID}

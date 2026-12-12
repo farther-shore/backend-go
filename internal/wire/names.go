@@ -144,3 +144,13 @@ const (
 	ScopeNonProduction = "non-production"
 	ScopeKindPrefix    = "kind:"
 )
+
+// Product analytics batch transport and usage-signing key derivation.
+const (
+	ProductEventsPath       = "/v1/events"
+	ProductEventsMethod     = "POST"
+	HeaderEventsKeyID       = "x-fs-events-key-id"
+	HeaderEventsSignature   = "x-fs-events-signature"
+	EventsContentTypeHeader = "content-type"
+	UsageSigningInfo        = "fs-usage-signing-v1"
+)

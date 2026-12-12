@@ -71,8 +71,9 @@ type Platform struct {
 	// URL is the base URL of the fake API.
 	URL string
 
-	server *httptest.Server
-	key    wire.JWK
+	inMemory bool
+	server   *httptest.Server
+	key      wire.JWK
 
 	webhookSecret          string
 	previews               []string
@@ -132,7 +133,8 @@ func ProductionOnlyWebhooks() PlatformOption {
 	return func(p *Platform) { p.productionOnlyWebhooks = true }
 }
 
-// NewPlatform starts a fake platform that is shut down when the test ends.
+// NewPlatform creates a fake platform. By default it listens on a test server
+// that is shut down when the test ends; InMemory uses an HTTP transport instead.
 func NewPlatform(t testing.TB, options ...PlatformOption) *Platform {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
@@ -150,6 +152,10 @@ func NewPlatform(t testing.TB, options ...PlatformOption) *Platform {
 	for _, option := range options {
 		option(p)
 	}
+	if p.inMemory {
+		p.URL = "https://platform.test"
+		return p
+	}
 	p.server = httptest.NewServer(http.HandlerFunc(p.serve))
 	p.URL = p.server.URL
 	t.Cleanup(p.server.Close)
@@ -159,6 +165,9 @@ func NewPlatform(t testing.TB, options ...PlatformOption) *Platform {
 // Client returns an SDK client that talks to this platform. Options are
 // applied after the platform's own, so they can override them.
 func (p *Platform) Client(options ...backend.Option) *backend.Client {
+	if p.inMemory {
+		options = append([]backend.Option{backend.WithHTTPClient(&http.Client{Transport: platformTransport{p}})}, options...)
+	}
 	client, err := backend.New(append([]backend.Option{
 		backend.WithSecretKey(SecretKey),
 		backend.WithAPIURL(p.URL),

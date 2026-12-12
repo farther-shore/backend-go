@@ -271,17 +271,23 @@ func (c *Client) dispatchWebhook(ctx context.Context, body []byte, delivery webh
 	case handler == nil:
 		outcome = WebhookOutcomeIgnored
 	}
+	var err error
 	if handler != nil {
-		if err := runWebhookHandler(ctx, handler, event); err != nil {
-			c.logger.Error("farthershore: webhook handler failed", slog.String(logKeyWebhookID, id),
-				slog.String(logKeyEventType, string(eventType)), slog.Any(logKeyError, err))
-			if known {
-				settle(false)
-				return failed(ErrorCodeHandlerError)
-			}
-		}
+		err = runWebhookHandler(ctx, handler, event)
 	}
-	settle(true)
+	if err == nil {
+		settle(true)
+		return accepted(outcome)
+	}
+	// A failed known event is retried; an unknown type is never redelivered.
+	settle(!known)
+	safeWarn(func(string) {
+		c.logger.Error("farthershore: webhook handler failed", slog.String(logKeyWebhookID, id),
+			slog.String(logKeyEventType, string(eventType)), slog.Any(logKeyError, err))
+	}, "")
+	if known {
+		return failed(ErrorCodeHandlerError)
+	}
 	return accepted(outcome)
 }
 

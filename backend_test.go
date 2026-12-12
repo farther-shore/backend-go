@@ -774,7 +774,7 @@ func TestReportAfterSwitchingProtocolsIsNotAttachedToTheResponse(t *testing.T) {
 	}
 }
 
-func TestLateDeliveryStopsAtTheCallersDeadline(t *testing.T) {
+func TestLateDeliveryWaitStopsAtTheCallersDeadline(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
 	platform.DelayReports(5 * time.Second)
 	fs := platform.Client()
@@ -786,9 +786,8 @@ func TestLateDeliveryStopsAtTheCallersDeadline(t *testing.T) {
 		defer cancel()
 		started := time.Now()
 		_, err := c.Report(ctx, backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}})
-		var reportErr *backend.ReportError
-		if !errors.As(err, &reportErr) {
-			t.Errorf("want a ReportError at the deadline, got %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("want the caller's deadline error, got %v", err)
 		}
 		if elapsed := time.Since(started); elapsed > 2*time.Second {
 			t.Errorf("the delivery ran %v past a 150ms deadline", elapsed)
@@ -807,8 +806,14 @@ func TestLateDeliverySurvivesTheCallerDisconnecting(t *testing.T) {
 		gone, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err := c.Report(gone, backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}})
-		return err
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+		return nil
 	}).ServeHTTP(httptest.NewRecorder(), req)
+	if err := fs.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if len(platform.Reports()) != 1 {
 		t.Errorf("usage was dropped because the caller's context was cancelled: %v", platform.Reports())
 	}

@@ -281,3 +281,164 @@ const (
 	// WebhookEventTypeWebhookTest is sent when a test delivery is requested.
 	WebhookEventTypeWebhookTest WebhookEventType = "webhook.test"
 )
+
+// productEventErrorCode is a stable analytics validation or delivery error code.
+type productEventErrorCode string
+
+// product analytics wire version, limits and domains shared by all backend SDKs.
+const (
+	productEventsVersion = 1
+
+	productEventInBandCount = 20
+
+	productEventInBandBytes = 8 * 1024
+
+	productEventBatchCount = 500
+
+	productEventBatchBytes = 256 * 1024
+
+	productEventNameChars = 64
+
+	productEventPropertyKeyChars = 128
+
+	productEventPropertyStringChars = 256
+
+	productEventPropertiesBytes = 2 * 1024
+
+	productEventIDDomain = "farthershore:product-event-id:v1\n"
+
+	productEventsSigningDomain = "farthershore:product-events:v1\n"
+
+	productEventBase32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+	productEventErrorCodeInvalidEventID productEventErrorCode = "invalid_event_id"
+
+	productEventErrorCodeInvalidEventName productEventErrorCode = "invalid_event_name"
+
+	productEventErrorCodeInvalidEventProperty productEventErrorCode = "invalid_event_property"
+
+	productEventErrorCodeInvalidEventTime productEventErrorCode = "invalid_event_time"
+
+	productEventErrorCodeTooManyEvents productEventErrorCode = "too_many_events"
+
+	productEventErrorCodeEventsTooLarge productEventErrorCode = "events_too_large"
+
+	productEventErrorCodeMissingCustomer productEventErrorCode = "missing_customer"
+
+	productEventErrorCodeInvalidSignature productEventErrorCode = "invalid_signature"
+
+	productEventErrorCodeInvalidBatch productEventErrorCode = "invalid_batch"
+)
+
+// productCostErrorCode describes malformed cost statements or failed delivery.
+type productCostErrorCode string
+
+// product cost versions, limits, fields and domains are shared wire vocabulary.
+const (
+	productCostsVersion = 1
+
+	productCostInBandCount = 20
+
+	productCostInBandBytes = 4096
+
+	productCostBatchCount = 500
+
+	productCostBatchBytes = 256 * 1024
+
+	productCostCategoryChars = 64
+
+	productCostProviderChars = 128
+
+	productCostModelChars = 128
+
+	productCostQuantityKeyChars = 64
+
+	productCostQuantityCount = 4
+
+	productCostRequestIDChars = 128
+
+	productCostIDDomain = "farthershore:product-cost-id:v1\n"
+
+	productCostErrorCodeInvalidCostID productCostErrorCode = productCostErrorCode(productEventErrorCodeInvalidEventID)
+
+	productCostErrorCodeInvalidCostCategory productCostErrorCode = "invalid_cost_category"
+
+	productCostErrorCodeInvalidCostQuantity productCostErrorCode = "invalid_cost_quantity"
+
+	productCostErrorCodeInvalidCostAmount productCostErrorCode = "invalid_cost_amount"
+
+	productCostErrorCodeInvalidCostCurrency productCostErrorCode = "invalid_cost_currency"
+
+	productCostErrorCodeInvalidCostTime productCostErrorCode = productCostErrorCode(productEventErrorCodeInvalidEventTime)
+
+	productCostErrorCodeTooManyCosts productCostErrorCode = "too_many_costs"
+
+	productCostErrorCodeCostsTooLarge productCostErrorCode = "costs_too_large"
+
+	productCostErrorCodeMissingCustomer productCostErrorCode = productCostErrorCode(productEventErrorCodeMissingCustomer)
+
+	productCostErrorCodeInvalidSignature productCostErrorCode = productCostErrorCode(productEventErrorCodeInvalidSignature)
+
+	productCostErrorCodeInvalidBatch productCostErrorCode = productCostErrorCode(productEventErrorCodeInvalidBatch)
+
+	productCostFieldID = "id"
+
+	productCostFieldCategory = "category"
+
+	productCostFieldProvider = "provider"
+
+	productCostFieldModel = "model"
+
+	productCostFieldQuantities = "quantities"
+
+	productCostFieldAmount = "amount"
+
+	productCostFieldCurrency = "currency"
+
+	productCostFieldAt = "at"
+
+	productCostFieldCustomer = "customer"
+
+	productCostFieldRequestID = "requestId"
+
+	productCostFieldCosts = "costs"
+
+	productCostFieldVersion = "costsVersion"
+
+	productCostReportedBasis = "reported"
+
+	productCostQuantitiesBasis = "quantities:"
+
+	productCostsUnsentWarning = "analytics costs were not sent: use SignProductEvents and SendProductEvents for responses without in-band usage."
+)
+
+// maxUsageMeasurements bounds measurements on either request usage transport.
+const maxUsageMeasurements = 50
+
+// productEventErrorCodes is the vocabulary accepted in batch rejection responses.
+var productEventErrorCodes = map[productEventErrorCode]struct{}{
+	productEventErrorCodeInvalidEventID:       {},
+	productEventErrorCodeInvalidEventName:     {},
+	productEventErrorCodeInvalidEventProperty: {},
+	productEventErrorCodeInvalidEventTime:     {},
+	productEventErrorCodeTooManyEvents:        {},
+	productEventErrorCodeEventsTooLarge:       {},
+	productEventErrorCodeMissingCustomer:      {},
+	productEventErrorCodeInvalidSignature:     {},
+	productEventErrorCodeInvalidBatch:         {},
+}
+
+// productCostErrorCodes is the vocabulary accepted in batch rejection responses.
+var productCostErrorCodes = map[productCostErrorCode]struct{}{
+	productCostErrorCodeInvalidCostID:       {},
+	productCostErrorCodeInvalidCostCategory: {},
+	productCostErrorCodeInvalidCostQuantity: {},
+	productCostErrorCodeInvalidCostAmount:   {},
+	productCostErrorCodeInvalidCostCurrency: {},
+	productCostErrorCodeInvalidCostTime:     {},
+	productCostErrorCodeTooManyCosts:        {},
+	productCostErrorCodeCostsTooLarge:       {},
+	productCostErrorCodeMissingCustomer:     {},
+	productCostErrorCodeInvalidSignature:    {},
+	productCostErrorCodeInvalidBatch:        {},
+}

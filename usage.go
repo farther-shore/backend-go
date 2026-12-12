@@ -201,6 +201,10 @@ func meterTotals(measurements []measurement) map[string]int64 {
 // headerPayload is the x-fs-metering value. Field order is part of the
 // documented format.
 type headerPayload struct {
+	CostsVersion        int               `json:"costsVersion,omitempty"`
+	Costs               []productCost     `json:"costs,omitempty"`
+	EventsVersion       int               `json:"eventsVersion,omitempty"`
+	Events              []productEvent    `json:"events,omitempty"`
 	Method              string            `json:"method"`
 	Path                string            `json:"path"`
 	RawDimsUnits        map[string]int64  `json:"rawDimsUnits,omitempty"`
@@ -223,36 +227,61 @@ func marshalJSON(value any) ([]byte, error) {
 // exactly one transport: response headers while they are still open,
 // otherwise a single post-stream delivery.
 type reporter struct {
-	secretKey string
-	method    string
-	path      string
-	response  ResponseHeaders
+	costs        []productCost
+	costFactory  eventFactory
+	onWarn       func(string)
+	events       []productEvent
+	eventFactory eventFactory
+	secretKey    string
+	method       string
+	path         string
+	response     ResponseHeaders
 	// deliver sends usage after the response has started.
 	deliver func(ctx context.Context, measurements []measurement, units map[string]string) error
+	spawn   func(func() func())
 
 	mu           sync.Mutex
 	stamped      []measurement
 	stampedUnits map[string]string
-	delivered    bool
-	// closed means the response can no longer carry usage. The response is
+	phase        reporterPhase
+	// beforeFlush is an internal scheduling hook for deterministic custody tests.
+	beforeFlush  func()
+	pending      []measurement
+	pendingUnits map[string]string
+	pendingDone  chan struct{}
+	pendingErr   error
+	// The response is
 	// dropped at that point: frameworks reuse response objects for later
 	// requests, so touching one after its request ended would write this
 	// request's usage, and the secret key, onto someone else's response.
-	closed bool
 }
 
 // closeResponse ends the response-header lane.
 func (r *reporter) closeResponse() {
 	r.mu.Lock()
-	r.closed = true
+	eventsUnsent := false
+	costsUnsent := false
+	if !r.hasStampedUsage() {
+		eventsUnsent = len(r.events) > 0
+		costsUnsent = len(r.costs) > 0
+		r.events = nil
+		r.costs = nil
+	}
+	r.transition("finish")
 	r.response = nil
 	r.mu.Unlock()
+	if eventsUnsent {
+		safeWarn(r.onWarn, warningEventsUnsent)
+	}
+	if costsUnsent {
+		safeWarn(r.onWarn, productCostsUnsentWarning)
+	}
 }
 
 func (r *reporter) responseOpen() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.closed && r.response != nil && r.response.Open()
+	return r.response != nil && r.response.Open()
 }
 
 func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, error) {
@@ -285,6 +314,9 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 		}
 		measurements = append(measurements, m)
 	}
+	if err := checkMeasurementCount(len(measurements)); err != nil {
+		return ReportResult{}, err
+	}
 	units, err := sumUnits(unitMaps...)
 	if err != nil {
 		return ReportResult{}, err
@@ -300,33 +332,111 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 		r.mu.Unlock()
 		return ReportResult{Transport: TransportResponseHeaders}, nil
 	}
-	switch {
-	case r.delivered:
+	switch r.phase {
+	case phaseFinalized:
 		r.mu.Unlock()
 		return ReportResult{}, &ReportError{Transport: TransportPostStream,
 			Reason: "this request already delivered its usage after the response started; pass every Usage to one Report call, or use the stream meter"}
-	case len(r.stamped) > 0 || r.stampedUnits != nil:
+	case phaseStamped:
 		r.mu.Unlock()
 		return ReportResult{}, &ReportError{Transport: TransportPostStream,
 			Reason: "this request already reported on the response headers; report all of a request's usage before the response starts"}
 	}
-	r.delivered = true
+	if r.phase == phasePostStreamPending {
+		if err := checkMeasurementCount(len(r.pending) + len(measurements)); err != nil {
+			r.mu.Unlock()
+			return ReportResult{}, err
+		}
+		if len(r.pending) > 0 && slices.ContainsFunc(measurements, func(m measurement) bool { return !sameDims(r.pending[0].Dims, m.Dims) }) {
+			r.mu.Unlock()
+			return ReportResult{}, usageError(ErrorCodeInvalidMeterValue, "one report carries one set of Dims")
+		}
+		nextUnits, sumErr := sumUnits(r.pendingUnits, units)
+		if sumErr != nil {
+			r.mu.Unlock()
+			return ReportResult{}, sumErr
+		}
+		r.pending = append(r.pending, measurements...)
+		r.pendingUnits = nextUnits
+		done := r.pendingDone
+		r.mu.Unlock()
+		return r.wait(ctx, done)
+
+	}
+	r.pending, r.pendingUnits = measurements, units
+	r.pendingDone = make(chan struct{})
+	r.transition("enqueue")
+
+	// Register ownership before exposing the accepted batch to shutdown.
+	run := func() func() { return r.flush(context.WithoutCancel(ctx)) }
+	if r.spawn != nil {
+		r.spawn(run)
+	} else {
+		go func() {
+			if warn := run(); warn != nil {
+				warn()
+			}
+		}()
+	}
+	done := r.pendingDone
+	r.mu.Unlock()
+	return r.wait(ctx, done)
+}
+
+func (r *reporter) wait(ctx context.Context, done <-chan struct{}) (ReportResult, error) {
+	select {
+	case <-ctx.Done():
+		return ReportResult{}, ctx.Err()
+	case <-done:
+		if r.pendingErr != nil {
+			return ReportResult{}, r.pendingErr
+		}
+		return ReportResult{Transport: TransportPostStream}, nil
+	}
+}
+
+// flush owns the batching window and outcome independently of every waiter.
+func (r *reporter) flush(ctx context.Context) func() {
+	ctx, cancel := context.WithTimeout(ctx, postStreamDeliveryTimeout)
+	defer cancel()
+	if r.beforeFlush != nil {
+		r.beforeFlush()
+	}
+	r.mu.Lock()
+	measurements, units := r.pending, r.pendingUnits
+	r.pending, r.pendingUnits = nil, nil
+	r.transition("flush")
 	r.mu.Unlock()
 
-	if err := r.deliver(ctx, measurements, units); err != nil {
+	deliveryErr := r.deliver(ctx, measurements, units)
+	if deliveryErr != nil {
 		var reportErr *ReportError
-		if errors.As(err, &reportErr) {
-			return ReportResult{}, reportErr
+		if errors.As(deliveryErr, &reportErr) {
+			r.pendingErr = reportErr
+		} else {
+			r.pendingErr = &ReportError{Transport: TransportPostStream, Reason: deliveryErr.Error(), cause: deliveryErr}
 		}
-		return ReportResult{}, &ReportError{Transport: TransportPostStream, Reason: err.Error(), cause: err}
 	}
-	return ReportResult{Transport: TransportPostStream}, nil
+	// Publish the outcome before logging: a logger that panics must not leave
+	// joined reports and Shutdown waiting forever.
+	close(r.pendingDone)
+	if r.pendingErr != nil && r.onWarn != nil {
+		code := warningDeliveryFailed
+		var reportErr *ReportError
+		if errors.As(r.pendingErr, &reportErr) && reportErr.Code != "" {
+			code = reportErr.Code
+		}
+		return func() { safeWarn(r.onWarn, "post_stream usage delivery failed: "+code) }
+	}
+	return nil
 }
+
+func (r *reporter) hasStampedUsage() bool { return len(r.stamped) > 0 || r.stampedUnits != nil }
 
 // stamp writes the request's whole usage so far onto the response headers.
 // It reports false when the headers can no longer carry it.
 func (r *reporter) stamp(measurements []measurement, units map[string]string) (bool, error) {
-	if r.closed || r.response == nil || r.delivered || !r.response.Open() {
+	if r.response == nil || r.phase == phasePostStreamPending || r.phase == phaseFinalized || !r.response.Open() {
 		return false, nil
 	}
 	if len(r.stamped) > 0 && slices.ContainsFunc(measurements, func(m measurement) bool {
@@ -334,12 +444,23 @@ func (r *reporter) stamp(measurements []measurement, units map[string]string) (b
 	}) {
 		return false, nil
 	}
+	if err := checkMeasurementCount(len(r.stamped) + len(measurements)); err != nil {
+		return false, err
+	}
 	all := append(slices.Clone(r.stamped), measurements...)
 	allUnits, err := sumUnits(r.stampedUnits, units)
 	if err != nil {
 		return false, err
 	}
 	payload := headerPayload{Method: strings.ToUpper(r.method), Path: r.path, UnitsConsumed: allUnits}
+	if len(r.events) > 0 {
+		payload.EventsVersion = productEventsVersion
+		payload.Events = r.events
+	}
+	if len(r.costs) > 0 {
+		payload.CostsVersion = productCostsVersion
+		payload.Costs = r.costs
+	}
 	if len(all) > 0 {
 		payload.RawDimsUnits = meterTotals(all)
 		payload.MeasurementsVersion = measurementsVersion
@@ -348,7 +469,7 @@ func (r *reporter) stamp(measurements []measurement, units map[string]string) (b
 	if r.secretKey == "" {
 		return false, nil
 	}
-	body, err := marshalJSON(payload)
+	body, err := asciiHeaderJSON(payload)
 	if err != nil {
 		return false, err
 	}
@@ -360,5 +481,42 @@ func (r *reporter) stamp(measurements []measurement, units map[string]string) (b
 		return false, nil
 	}
 	r.stamped, r.stampedUnits = all, allUnits
+	r.transition("stamp")
 	return true, nil
+}
+
+// reporterPhase tracks usage custody independently of the response lifetime.
+type reporterPhase uint8
+
+const (
+	phaseOpen reporterPhase = iota
+	phaseStamped
+	phasePostStreamPending
+	phaseFinalized
+)
+
+func (p reporterPhase) String() string {
+	return [...]string{"open", "stamped", "post_stream_pending", "finalized"}[p]
+}
+
+var reporterTransitions = map[reporterPhase]map[string]reporterPhase{
+	phaseOpen:              {"stamp": phaseStamped, "enqueue": phasePostStreamPending, "finish": phaseOpen},
+	phaseStamped:           {"stamp": phaseStamped, "finish": phaseStamped},
+	phasePostStreamPending: {"flush": phaseFinalized, "finish": phasePostStreamPending},
+	phaseFinalized:         {"finish": phaseFinalized},
+}
+
+func (r *reporter) transition(event string) {
+	if next, ok := reporterTransitions[r.phase][event]; ok {
+		r.phase = next
+	}
+}
+
+func checkMeasurementCount(count int) error {
+	if count > maxUsageMeasurements {
+		return usageError(ErrorCodeInvalidMeterValue,
+			"a request reports at most %d measurements, received %d: combine values into fewer meters or use the stream meter",
+			maxUsageMeasurements, count)
+	}
+	return nil
 }

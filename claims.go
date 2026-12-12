@@ -49,6 +49,7 @@ type SignedContext struct {
 	SubjectKey       string
 	SubjectKind      SubjectKind
 	ServiceAccountID string
+
 	// Roles and Permissions are nil when the claim was absent, and non-nil
 	// (possibly empty) when it was present.
 	Roles                        []string

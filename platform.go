@@ -28,6 +28,9 @@ const (
 	postStreamDeadline = 10 * time.Second
 	healthDeadline     = 5 * time.Second
 
+	// Four 10-second attempts and three Retry-After waits capped at 10 seconds.
+	postStreamDeliveryTimeout = 4*postStreamDeadline + 3*10*time.Second
+
 	maxResponseBytes = 1 << 20
 
 	bootstrapMinRefresh = 30 * time.Second

@@ -3,7 +3,7 @@ module github.com/farther-shore/backend-go/gin
 go 1.26.0
 
 require (
-	github.com/farther-shore/backend-go v0.3.2
+	github.com/farther-shore/backend-go v0.4.0
 	github.com/gin-gonic/gin v1.12.0
 )
 

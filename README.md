@@ -22,6 +22,8 @@ walks through a service from install to deploy.
 This is the backend SDK: it runs inside your API, on your customers' requests.
 It is not a client for the Farther Shore management API.
 
+Terminal post-stream delivery failures emit one warning through the client logger, even when every waiting caller has cancelled. Warnings identify the lane and error code and omit request bodies.
+
 ## Contents
 
 - [Requirements](#requirements)
@@ -449,6 +451,9 @@ webhook handler failed. Records carry `request_id`, `route_id`, `webhook_id`,
 **Timeouts and retries** are fixed. Usage delivered after the response is
 retried up to three times (after 100, 250 and 500 ms, or as `Retry-After`
 asks, up to 10 s) on a network error, `429` or `5xx`, with 10 s per attempt.
+An accepted batch owns its delivery with a 70 s total timeout. Caller contexts
+only bound how long Report waits; cancellation or a deadline does not discard
+the batch. Shutdown waits for accepted batches, including their batching window.
 Loading the configuration has a 10 s deadline, the gateway's public keys 5 s,
 and the webhook signing secrets 5 s.
 

@@ -21,7 +21,7 @@ import (
 
 const (
 	// finishDeadline bounds usage delivered after a handler has returned.
-	finishDeadline = time.Minute
+	finishDeadline = postStreamDeliveryTimeout
 )
 
 // Keys of the attributes the client logs with.
@@ -203,6 +203,18 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// spawnDelivery registers work synchronously, including its batching window.
+func (c *Client) spawnDelivery(run func() func()) {
+	c.pending.begin()
+	go func() {
+		warn := run()
+		c.pending.end()
+		if warn != nil {
+			warn()
+		}
+	}()
+}
+
 // deliveries counts usage deliveries in flight, so Shutdown can wait for
 // them. A sync.WaitGroup cannot be used: deliveries start at any time,
 // including while Shutdown is waiting.
@@ -306,6 +318,8 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 	}
 	verified.client = c
 	verified.reporter = &reporter{
+		spawn:     c.spawnDelivery,
+		onWarn:    func(message string) { c.logger.Warn(message) },
 		secretKey: c.secretKey,
 		method:    req.Method,
 		path:      req.Path,
@@ -342,6 +356,27 @@ func (c *Client) preflight(header func(string) (string, bool)) error {
 	return checkTimestamp(c.now().Unix(), h.timestamp, window, skew)
 }
 
+// deliveryOwnsFailure reports whether err belongs to the owned background
+// delivery, which logs its own terminal failure: the waiter ran out of time
+// while delivery was pending, or delivery already finished with this error.
+func (r *reporter) deliveryOwnsFailure(err error) bool {
+	r.mu.Lock()
+	done := r.pendingDone
+	r.mu.Unlock()
+	if done == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	select {
+	case <-done:
+		return errors.Is(err, r.pendingErr)
+	default:
+		return false
+	}
+}
+
 // finish reports unreported stream usage once a handler has returned. With
 // the response headers still open it is immediate and makes no network call;
 // otherwise delivery continues in the background so the response is not held
@@ -351,23 +386,39 @@ func (c *Client) finish(verified *Context, headersOpen bool) {
 	if meter == nil || meter.Ended() {
 		return
 	}
-	end := func(ctx context.Context) {
+	end := func(ctx context.Context) func() {
 		if _, err := meter.End(ctx); err != nil {
-			c.logger.Error("farthershore: stream usage was not recorded",
-				slog.String(logKeyRequestID, verified.RequestID), slog.Any(logKeyError, err))
+			// The owned delivery logs its own terminal failure, even if this
+			// waiter times out first. Only failures before delivery belong here.
+			var invalid *UsageError
+			code := "not_recorded"
+			if errors.As(err, &invalid) {
+				code = string(invalid.Code)
+			} else if verified.reporter.deliveryOwnsFailure(err) {
+				return nil
+			}
+			return func() {
+				safeWarn(func(message string) { c.logger.Warn(message) }, "stream usage was not recorded: "+code)
+			}
 		}
+		return nil
 	}
 	if headersOpen {
-		end(context.Background())
+		if warn := end(context.Background()); warn != nil {
+			warn()
+		}
 		return
 	}
 	c.pending.begin()
 	// The request has ended, so its context is gone; the delivery gets its own.
 	go func() {
-		defer c.pending.end()
 		ctx, cancel := context.WithTimeout(context.Background(), finishDeadline)
 		defer cancel()
-		end(ctx)
+		warn := end(ctx)
+		c.pending.end()
+		if warn != nil {
+			warn()
+		}
 	}()
 }
 

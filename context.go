@@ -76,18 +76,22 @@ func (c *Context) Report(ctx context.Context, usage ...Usage) (ReportResult, err
 // A request has one meter: every call returns the same one.
 func (c *Context) MeterStream() *StreamMeter {
 	c.meterMu.Lock()
-	defer c.meterMu.Unlock()
 	if c.meter == nil {
 		c.meter = &StreamMeter{
 			report:  c.reporter.report,
 			warning: c.streamWarning,
 			totals:  map[string]map[string]int64{},
 		}
+		meter := c.meter
+		c.meterMu.Unlock()
 		if c.streamWarning != "" && c.client != nil {
-			c.client.logger.Warn("farthershore: "+c.streamWarning, slog.String(logKeyRouteID, c.RouteID))
+			safeWarn(func(message string) { c.client.logger.Warn(message, slog.String(logKeyRouteID, c.RouteID)) }, "farthershore: "+c.streamWarning)
 		}
+		return meter
 	}
-	return c.meter
+	meter := c.meter
+	c.meterMu.Unlock()
+	return meter
 }
 
 func (c *Context) currentMeter() *StreamMeter {
