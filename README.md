@@ -275,6 +275,46 @@ business's usage unit as exact decimal strings, with no meter:
 _, err := fsc.Report(r.Context(), backend.Usage{UnitsConsumed: map[string]string{"credits": "7.5"}})
 ```
 
+### Background usage: no request
+
+> **Not available yet.** This SDK does not yet read the report address from a
+> verified request, so its reports cannot reach the platform. Background usage
+> reporting works only in the Node SDK for now.
+
+Some usage has no request behind it: a running sandbox, stored data, a nightly
+job. Declare it in your business with `fs.backgroundUsage()`, save the
+customer's `SubscriberID` and the report address when they start the work, and
+report while it runs:
+
+```go
+minute := time.Now().Truncate(time.Minute)
+result, err := client.ReportBackgroundUsage(ctx, backend.BackgroundUsage{
+	Source:       "sandbox_compute",
+	SubscriberID: sandbox.SubscriberID,
+	ReportURL:    sandbox.ReportURL,
+	EventID:      sandbox.ID + ":" + minute.Format(time.RFC3339),
+	OccurredAt:   minute,
+	Usage:        backend.Usage{UnitsConsumed: map[string]string{"compute_ms": "60000"}},
+})
+if err != nil {
+	return err // not confirmed
+}
+if result.Stop {
+	sandbox.Stop()
+}
+```
+
+`ReportURL` is the report address of one of the customer's requests. The amount
+is what `Report` takes: units, a measurement, or both. It is drawn from the same
+balance and counted against the same limits as the customer's requests. The work
+has already happened, so a report is counted even when nothing is left, and
+`Stop` tells you to end the work. `StopReason` is a
+`backend.BackgroundUsageStopReason`. The work can only stop when a report is
+answered, so report often. Report within 7 days of `OccurredAt`; the same
+`EventID` counts once. When a `*ReportError` has `Status` 0, 429 or 5xx, send
+the report again. Any other status is a refusal: keep the report and fix its
+cause first.
+
 ## Webhooks
 
 Farther Shore tells your backend when something changes: a subscription is
@@ -531,6 +571,7 @@ same codes and statuses are used by every Farther Shore backend SDK.
 | `invalid_meter_key`           | none   | A `UsageError`: a meter, measure or dimension name is invalid.                |
 | `invalid_meter_value`         | none   | A `UsageError`: a value is negative, too large or inconsistent.               |
 | `invalid_units_consumed`      | none   | A `UsageError`: a `UnitsConsumed` key or amount is invalid.                   |
+| `invalid_background_usage`    | none   | A `UsageError`: a `BackgroundUsage` field is missing or malformed.            |
 | `invalid_configuration`       | none   | Returned by `New` for an option it cannot honour.                             |
 
 ## Testing

@@ -6,6 +6,14 @@ break the API, and every break is listed here.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
+- `Client.ReportBackgroundUsage` reports usage that no request caused, such as a
+  running sandbox or stored data. The result says whether the customer's work
+  should stop and what is left of their balance. Not available yet: this SDK
+  does not yet read the report address from a verified request, so background
+  usage reporting works only in the Node SDK for now.
+
 ## [0.4.0] - 2026-12-11
 
 - Escape the entire response-metering payload to ASCII before signing its exact

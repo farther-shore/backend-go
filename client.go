@@ -432,16 +432,15 @@ type postStreamEvent struct {
 	Measurements        []measurement     `json:"measurements,omitempty"`
 }
 
-// deliverPostStream sends usage reported after the response started. It
-// stops at ctx's deadline but not on cancellation alone: a caller that
-// disconnects is still billed.
+// deliverPostStream sends usage reported after the response started. Its
+// caller detaches ctx from the request (context.WithoutCancel), so neither a
+// disconnect nor the request's deadline ends delivery: a caller that
+// disconnects is still billed. Each try is bounded by postStreamDeadline and
+// the tries by the client's retry delays.
 func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measurements []measurement, units map[string]string) error {
 	c.pending.begin()
 	defer c.pending.end()
-	fail := func(format string, args ...any) error {
-		wrapped := fmt.Errorf(format, args...)
-		return &ReportError{Transport: TransportPostStream, Reason: wrapped.Error(), cause: errors.Unwrap(wrapped)}
-	}
+	fail := notDelivered
 	if verified.SignedContext == nil || verified.SignedContext.SubscriptionID == "" {
 		return fail("this request carries no subscription, so usage reported after the response starts cannot be attributed; report before the response starts")
 	}
@@ -481,25 +480,31 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 	if !strings.HasPrefix(endpoint, wire.SchemeHTTP) && !strings.HasPrefix(endpoint, wire.SchemeHTTPS) {
 		endpoint = c.apiURL + endpoint
 	}
-	signature := wire.HMAC(body, metering.Credential)
-	deadline, hasDeadline := ctx.Deadline()
-	ctx = context.WithoutCancel(ctx)
-	if hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
+	return c.deliverUsage(ctx, endpoint, metering.Credential, body, func([]byte) error { return nil })
+}
+
+// deliverUsage posts one signed usage report until the platform answers it,
+// and passes the accepting answer to read. An answer read refuses is sent
+// again like a broken connection: every try sends the same bytes, which never
+// count twice.
+func (c *Client) deliverUsage(ctx context.Context, endpoint, credential string, body []byte, read func(answer []byte) error) error {
+	fail := notDelivered
+	signature := wire.HMAC(body, credential)
 
 	for attempt := 0; ; attempt++ {
-		status, retryAfter, platform, err := c.postUsage(ctx, endpoint, metering.Credential, signature, body)
+		status, retryAfter, answer, err := c.postUsage(ctx, endpoint, credential, signature, body)
 		if err == nil && status >= 200 && status <= 299 {
-			return nil
+			if err = read(answer); err == nil {
+				return nil
+			}
 		}
 		retryable := err != nil || status == http.StatusTooManyRequests || status >= 500
 		if !retryable || attempt >= len(c.retryDelays) {
 			if err != nil {
 				return fail("%w", err)
 			}
+			var platform platformError
+			_ = json.Unmarshal(answer, &platform)
 			reason := fmt.Sprintf("the platform returned HTTP %d", status)
 			if platform.Error.Code != "" {
 				reason += " " + platform.Error.Code
@@ -523,13 +528,13 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 
 func (c *Client) postUsage(
 	ctx context.Context, endpoint, credential, signature string, body []byte,
-) (status int, retryAfter time.Duration, platform platformError, err error) {
+) (status int, retryAfter time.Duration, answer []byte, err error) {
 	retryAfter = -1
 	ctx, cancel := context.WithTimeout(ctx, postStreamDeadline)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return 0, retryAfter, platform, err
+		return 0, retryAfter, nil, err
 	}
 	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+credential)
 	req.Header.Set(wire.HeaderContentType, wire.ContentTypeJSON)
@@ -537,12 +542,10 @@ func (c *Client) postUsage(
 	req.Header.Set(wire.HeaderMeteringSignature, signature)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return 0, retryAfter, platform, err
+		return 0, retryAfter, nil, err
 	}
 	defer res.Body.Close()
-	if data, readErr := readBounded(res.Body); readErr == nil {
-		_ = json.Unmarshal(data, &platform)
-	}
+	answer, _ = readBounded(res.Body)
 	if raw := res.Header.Get(wire.HeaderRetryAfter); raw != "" {
 		if seconds, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && seconds >= 0 {
 			retryAfter = time.Duration(seconds * float64(time.Second))
@@ -550,7 +553,7 @@ func (c *Client) postUsage(
 			retryAfter = max(0, at.Sub(c.now()))
 		}
 	}
-	return res.StatusCode, retryAfter, platform, nil
+	return res.StatusCode, retryAfter, answer, nil
 }
 
 func newNonce() string {

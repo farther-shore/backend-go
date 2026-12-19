@@ -76,12 +76,15 @@ const (
 	ErrorCodeHandlerError              ErrorCode = "handler_error"
 )
 
-// Codes of a [*UsageError]: usage passed to [Context.Report] or a
-// [StreamMeter] is malformed. They are never an HTTP answer.
+// Codes of a [*UsageError]: usage passed to [Context.Report], a [StreamMeter]
+// or [Client.ReportBackgroundUsage] is malformed. They are never an HTTP answer.
 const (
 	ErrorCodeInvalidMeterKey      ErrorCode = "invalid_meter_key"
 	ErrorCodeInvalidMeterValue    ErrorCode = "invalid_meter_value"
 	ErrorCodeInvalidUnitsConsumed ErrorCode = "invalid_units_consumed"
+	// ErrorCodeInvalidBackgroundUsage means the source, customer, id, time or
+	// address of a [BackgroundUsage] is missing or malformed.
+	ErrorCodeInvalidBackgroundUsage ErrorCode = "invalid_background_usage"
 )
 
 // ErrorCodeInvalidConfiguration is returned by [New] for an option it
@@ -145,6 +148,19 @@ const (
 	// TransportPostStream means the usage was delivered with a separate call
 	// after the response had started.
 	TransportPostStream Transport = "post_stream"
+)
+
+// BackgroundUsageStopReason says why a customer's background work should stop.
+type BackgroundUsageStopReason string
+
+const (
+	// BackgroundUsageStopReasonBalanceExhausted means their balance is used up.
+	BackgroundUsageStopReasonBalanceExhausted BackgroundUsageStopReason = "balance_exhausted"
+	// BackgroundUsageStopReasonLimitReached means they reached a limit.
+	BackgroundUsageStopReasonLimitReached BackgroundUsageStopReason = "limit_reached"
+	// BackgroundUsageStopReasonCustomerInactive means their subscription no
+	// longer serves them.
+	BackgroundUsageStopReasonCustomerInactive BackgroundUsageStopReason = "customer_inactive"
 )
 
 // SubjectKind says whether the caller is a member (a person) or a service
