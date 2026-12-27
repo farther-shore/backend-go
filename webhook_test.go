@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	backend "github.com/farther-shore/backend-go"
 	"github.com/farther-shore/backend-go/backendtest"
+	"github.com/farther-shore/backend-go/internal/wire"
 )
 
 // deliver serves one webhook delivery through the middleware and returns the
@@ -63,6 +65,14 @@ func TestWebhookIsVerifiedAndHandled(t *testing.T) {
 
 func TestWebhookRefusals(t *testing.T) {
 	data := map[string]any{"subscriptionId": "sub_1"}
+	with := func(header, value string) func(*backendtest.Platform) *http.Request {
+		return func(p *backendtest.Platform) *http.Request {
+			req := p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data)
+			req.Header.Set(header, value)
+			return req
+		}
+	}
+	without := func(header string) func(*backendtest.Platform) *http.Request { return with(header, "") }
 	cases := []struct {
 		name   string
 		build  func(p *backendtest.Platform) *http.Request
@@ -75,8 +85,29 @@ func TestWebhookRefusals(t *testing.T) {
 		{"unsigned", func(p *backendtest.Platform) *http.Request {
 			return httptest.NewRequest("POST", backend.WebhookPath, strings.NewReader(`{}`))
 		}, 400, string(backend.WebhookVerificationReasonMissingHeaders)},
-		{"signed with another secret", func(p *backendtest.Platform) *http.Request {
-			return p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data, backendtest.WebhookSecret("fswh_b3RoZXItc2VjcmV0"))
+		{"signed for another secret key", func(p *backendtest.Platform) *http.Request {
+			return p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data, backendtest.WebhookForSecretKey("fsrt_test_other"))
+		}, 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"signed by another platform", func(*backendtest.Platform) *http.Request {
+			return backendtest.NewPlatform(t).Webhook(backend.WebhookEventTypeSubscriptionCanceled, data)
+		}, 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"signed with a certificate for requests", func(p *backendtest.Platform) *http.Request {
+			req, signed := p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data), newRequest("POST", "/", "")
+			p.Sign(signed)
+			req.Header.Set(wire.HeaderCertificate, signed.Header.Get(wire.HeaderCertificate))
+			return req
+		}, 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"certificate missing", without(wire.HeaderCertificate), 400, string(backend.WebhookVerificationReasonMissingHeaders)},
+		{"key ids missing", without(wire.HeaderKeyIDs), 400, string(backend.WebhookVerificationReasonMissingHeaders)},
+		{"key ids malformed", with(wire.HeaderKeyIDs, "one"), 400, string(backend.WebhookVerificationReasonMissingHeaders)},
+		{"timestamp not a number", with(wire.HeaderWebhookTimestamp, "soon"), 401, string(backend.WebhookVerificationReasonInvalidTimestamp)},
+		{"timestamp too long", with(wire.HeaderWebhookTimestamp, "1750000000000"), 401, string(backend.WebhookVerificationReasonInvalidTimestamp)},
+		{"timestamp changed after signing", with(wire.HeaderWebhookTimestamp, "1750000000"), 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"id changed after signing", with(wire.HeaderWebhookID, "evt_other"), 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"body is not JSON", func(p *backendtest.Platform) *http.Request {
+			req := httptest.NewRequest("POST", backend.WebhookPath, strings.NewReader("nope"))
+			p.SignWebhook(req, []byte("nope"))
+			return req
 		}, 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
 		{"body changed after signing", func(p *backendtest.Platform) *http.Request {
 			req := p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data)
@@ -84,6 +115,9 @@ func TestWebhookRefusals(t *testing.T) {
 			req.Body = io.NopCloser(bytes.NewReader(bytes.Replace(body, []byte("sub_1"), []byte("sub_2"), 1)))
 			return req
 		}, 401, string(backend.WebhookVerificationReasonNoMatchingSignature)},
+		{"signed ninety seconds ago", func(p *backendtest.Platform) *http.Request {
+			return p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data, backendtest.WebhookAt(time.Now().Add(-90*time.Second)))
+		}, 401, string(backend.WebhookVerificationReasonTimestampOutOfTolerance)},
 		{"signed ten minutes ago", func(p *backendtest.Platform) *http.Request {
 			return p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data, backendtest.WebhookAt(time.Now().Add(-10*time.Minute)))
 		}, 401, string(backend.WebhookVerificationReasonTimestampOutOfTolerance)},
@@ -100,7 +134,7 @@ func TestWebhookRefusals(t *testing.T) {
 			req := p.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data, backendtest.WebhookID("evt_body"))
 			body, _ := io.ReadAll(req.Body)
 			req.Body = io.NopCloser(bytes.NewReader(body))
-			backendtest.SignWebhook(req, p.WebhookSecret(), "evt_header", time.Now(), body)
+			p.SignWebhook(req, body, backendtest.WebhookID("evt_header"))
 			return req
 		}, 400, string(backend.ErrorCodeInvalidEnvelope)},
 		{"too large", func(p *backendtest.Platform) *http.Request {
@@ -111,14 +145,28 @@ func TestWebhookRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			platform := backendtest.NewPlatform(t)
 			ran := false
+			var rejected []backend.WebhookRejection
 			fs := platform.Client(backend.WithWebhookHandler(backend.WebhookEventTypeSubscriptionCanceled,
 				func(context.Context, *backend.WebhookEvent) error {
 					ran = true
 					return nil
+				}),
+				// A panic in the observer must not change the answer.
+				backend.WithRejectedWebhookHandler(func(_ context.Context, rejection backend.WebhookRejection) {
+					rejected = append(rejected, rejection)
+					panic("bug in the observer")
 				}))
 			status, body := deliver(t, fs, tc.build(platform))
 			if status != tc.status || body["error"] != tc.code {
 				t.Errorf("got %d %v, want %d %s", status, body, tc.status, tc.code)
+			}
+			switch {
+			case tc.status == http.StatusMethodNotAllowed:
+				if len(rejected) != 0 {
+					t.Errorf("a request that is no delivery was observed: %+v", rejected)
+				}
+			case len(rejected) != 1 || string(rejected[0].Verification)+string(rejected[0].Code) != tc.code || rejected[0].Detail == "":
+				t.Errorf("the observer saw %+v, want one rejection for %s with a detail", rejected, tc.code)
 			}
 			if ran {
 				t.Error("the handler ran for a refused delivery")
@@ -211,7 +259,13 @@ func TestWebhookStoreStopsARedeliveryFromRunningTwice(t *testing.T) {
 	platform := backendtest.NewPlatform(t)
 	store := &memoryWebhookStore{states: map[string]backend.WebhookClaimState{}}
 	runs, failNext := 0, true
+	var duplicates []string
 	fs := platform.Client(backend.WithWebhookStore(store),
+		// A panic in the observer must not change the answer.
+		backend.WithDuplicateWebhookHandler(func(_ context.Context, id string, _ backend.WebhookEventType) {
+			duplicates = append(duplicates, id)
+			panic("bug in the observer")
+		}),
 		backend.WithWebhookHandler(backend.WebhookEventTypeCustomerCreated, func(context.Context, *backend.WebhookEvent) error {
 			runs++
 			if failNext {
@@ -231,8 +285,14 @@ func TestWebhookStoreStopsARedeliveryFromRunningTwice(t *testing.T) {
 	if status, body := send(); status != 200 || body["kind"] != string(backend.WebhookOutcomeHandled) {
 		t.Fatalf("redelivery after a failure: %d %v", status, body)
 	}
+	if len(duplicates) != 0 {
+		t.Errorf("a delivery that ran was observed as a duplicate: %v", duplicates)
+	}
 	if status, body := send(); status != 200 || body["kind"] != string(backend.WebhookOutcomeDuplicate) {
 		t.Fatalf("redelivery after success: %d %v", status, body)
+	}
+	if len(duplicates) != 1 || duplicates[0] != "evt_dup" {
+		t.Errorf("duplicates observed = %v, want evt_dup once", duplicates)
 	}
 	if runs != 2 {
 		t.Errorf("the handler ran %d times, want 2", runs)
@@ -244,25 +304,134 @@ func TestWebhookStoreStopsARedeliveryFromRunningTwice(t *testing.T) {
 	}
 }
 
-func TestWebhookWithExplicitSecrets(t *testing.T) {
-	platform := backendtest.NewPlatform(t)
-	const secret = "fswh_ZXhwbGljaXQtc2VjcmV0LWZvci10ZXN0cw=="
-	handled := 0
-	fs := platform.Client(backend.WithWebhookSecrets("fswh_b2xk", secret),
-		backend.WithWebhookHandler(backend.WebhookEventTypeWebhookTest, func(context.Context, *backend.WebhookEvent) error {
-			handled++
-			return nil
-		}))
-	data := map[string]any{"businessId": backendtest.BusinessID, "sentAt": "2026-11-30T00:00:00Z"}
+// panickingWebhookStore is a store with a bug, such as a nil database client.
+type panickingWebhookStore struct{ claims bool }
 
-	if status, body := deliver(t, fs, platform.Webhook(backend.WebhookEventTypeWebhookTest, data, backendtest.WebhookSecret(secret))); status != 200 {
-		t.Errorf("signed with the explicit secret: %d %v", status, body)
+func (s panickingWebhookStore) Claim(context.Context, string) (backend.WebhookClaim, error) {
+	if s.claims {
+		return backend.WebhookClaim{State: backend.WebhookClaimStateFresh, Token: "lease"}, nil
 	}
-	if status, _ := deliver(t, fs, platform.Webhook(backend.WebhookEventTypeWebhookTest, data)); status != 401 {
-		t.Errorf("signed with the platform's secret instead: %d, want 401", status)
+	panic("store bug")
+}
+
+func (panickingWebhookStore) Settle(context.Context, string, string, bool) error { panic("store bug") }
+
+func TestAPanickingWebhookStoreDoesNotEscape(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	runs := 0
+	send := func(store backend.WebhookStore) (int, map[string]any) {
+		fs := platform.Client(backend.WithWebhookStore(store),
+			backend.WithWebhookHandler(backend.WebhookEventTypeCustomerCreated, func(context.Context, *backend.WebhookEvent) error {
+				runs++
+				return nil
+			}))
+		return deliver(t, fs, platform.Webhook(backend.WebhookEventTypeCustomerCreated,
+			map[string]any{"customerId": "cus_1", "createdAt": "2026-11-30T00:00:00Z"}))
 	}
-	if handled != 1 {
-		t.Errorf("handled %d deliveries, want 1", handled)
+	if status, body := send(panickingWebhookStore{}); status != 503 || body["error"] != string(backend.ErrorCodeStoreUnavailable) || runs != 0 {
+		t.Errorf("a claim that panics: %d %v after %d runs", status, body, runs)
+	}
+	if status, body := send(panickingWebhookStore{claims: true}); status != 200 || runs != 1 {
+		t.Errorf("a settle that panics: %d %v after %d runs", status, body, runs)
+	}
+}
+
+// failingWebhookStore cannot claim an event, or cannot settle one it claimed.
+type failingWebhookStore struct{ claims bool }
+
+func (s failingWebhookStore) Claim(context.Context, string) (backend.WebhookClaim, error) {
+	if s.claims {
+		return backend.WebhookClaim{State: backend.WebhookClaimStateFresh, Token: "lease"}, nil
+	}
+	return backend.WebhookClaim{}, errors.New("store offline")
+}
+
+func (failingWebhookStore) Settle(context.Context, string, string, bool) error {
+	return errors.New("store offline")
+}
+
+func TestAWebhookStoreThatFailsIsLogged(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	for name, tc := range map[string]struct {
+		store   backend.WebhookStore
+		message string
+		cause   string
+	}{
+		"claim fails":   {failingWebhookStore{}, "could not claim", "store offline"},
+		"claim panics":  {panickingWebhookStore{}, "could not claim", "store bug"},
+		"settle fails":  {failingWebhookStore{claims: true}, "could not settle", "store offline"},
+		"settle panics": {panickingWebhookStore{claims: true}, "could not settle", "store bug"},
+	} {
+		var logs bytes.Buffer
+		fs := platform.Client(backend.WithWebhookStore(tc.store), backend.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
+		delivery := platform.Webhook(backend.WebhookEventTypePaymentFailed,
+			map[string]any{"invoiceId": "in_secret"}, backendtest.WebhookID("evt_store"))
+		deliver(t, fs, delivery)
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Errorf("%s: want one record, got %q", name, logs.String())
+			continue
+		}
+		message, _ := record["msg"].(string)
+		cause, _ := record["error"].(string)
+		if record["level"] != "ERROR" || record["webhook_id"] != "evt_store" ||
+			record["event_type"] != string(backend.WebhookEventTypePaymentFailed) ||
+			!strings.Contains(message, tc.message) || !strings.Contains(cause, tc.cause) {
+			t.Errorf("%s: logged %s", name, logs.String())
+		}
+		if strings.Contains(logs.String(), "in_secret") || strings.Contains(logs.String(), backendtest.SecretKey) {
+			t.Errorf("%s: the log holds the body or the key: %s", name, logs.String())
+		}
+	}
+}
+
+func TestVerifyWebhook(t *testing.T) {
+	platform := backendtest.NewPlatform(t, backendtest.WithPreview("env_preview"))
+	read := func(req *http.Request) backend.WebhookRequest {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return backend.WebhookRequest{Method: req.Method, Body: body, Header: func(name string) (string, bool) {
+			values := req.Header.Values(name)
+			return strings.Join(values, ""), len(values) > 0
+		}}
+	}
+	at := time.Now().Truncate(time.Second)
+	delivery := read(platform.Webhook(backend.WebhookEventTypeCustomerCreated, map[string]any{},
+		backendtest.WebhookID("evt_1"), backendtest.WebhookEnvironment("env_preview"), backendtest.WebhookAt(at)))
+
+	got, err := backend.VerifyWebhook(backendtest.SecretKey, delivery, platform.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "evt_1" || !got.SignedAt.Equal(at) || got.BusinessID != backendtest.BusinessID ||
+		got.EnvironmentID == nil || *got.EnvironmentID != "env_preview" || got.Type != backend.WebhookEventTypeCustomerCreated {
+		t.Errorf("verified = %+v", got)
+	}
+	production := read(platform.Webhook(backend.WebhookEventTypeCustomerCreated, map[string]any{}))
+	if got, err := backend.VerifyWebhook(backendtest.SecretKey, production, platform.Root()); err != nil || got.EnvironmentID != nil {
+		t.Errorf("a production event: %+v, %v", got, err)
+	}
+
+	for name, verify := range map[string]func() (*backend.VerifiedWebhook, error){
+		"another secret key": func() (*backend.VerifiedWebhook, error) {
+			return backend.VerifyWebhook("fsrt_test_other", delivery, platform.Root())
+		},
+		"the pinned roots do not vouch for a test platform": func() (*backend.VerifiedWebhook, error) {
+			return backend.VerifyWebhook(backendtest.SecretKey, delivery)
+		},
+	} {
+		_, err := verify()
+		var refused *backend.WebhookVerificationError
+		if !errors.As(err, &refused) || refused.Reason != backend.WebhookVerificationReasonNoMatchingSignature || refused.Detail == "" {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	_, err = backend.VerifyWebhook(backendtest.SecretKey, backend.WebhookRequest{})
+	var refused *backend.WebhookVerificationError
+	if !errors.As(err, &refused) || refused.Reason != backend.WebhookVerificationReasonMissingHeaders {
+		t.Errorf("an empty request: %v", err)
 	}
 }
 
@@ -280,11 +449,8 @@ func TestWebhookEnvironments(t *testing.T) {
 		{name: "a preview environment on a production-only key",
 			platform: []backendtest.PlatformOption{backendtest.WithPreview("env_preview"), backendtest.ProductionOnly()},
 			env:      "env_preview", status: 401, code: string(backend.ErrorCodeEnvironmentMismatch)},
-		{name: "a preview environment signed with a production-only signing secret",
-			platform: []backendtest.PlatformOption{backendtest.WithPreview("env_preview"), backendtest.ProductionOnlyWebhooks()},
-			env:      "env_preview", status: 401, code: string(backend.ErrorCodeEnvironmentMismatch)},
-		{name: "production signed with a production-only signing secret",
-			platform: []backendtest.PlatformOption{backendtest.ProductionOnlyWebhooks()}, status: 200},
+		{name: "production on a production-only key",
+			platform: []backendtest.PlatformOption{backendtest.ProductionOnly()}, status: 200},
 		{name: "an environment that no longer exists, on a key for every environment",
 			env: "env_deleted", status: 200},
 		{name: "an environment that no longer exists, on a production-only key",
@@ -335,7 +501,7 @@ func TestWebhookEnvelopeMustDescribeItsEnvironmentConsistently(t *testing.T) {
 		mutate(envelope)
 		body, _ := json.Marshal(envelope)
 		req.Body = io.NopCloser(bytes.NewReader(body))
-		backendtest.SignWebhook(req, platform.WebhookSecret(), "evt_env", time.Now(), body)
+		platform.SignWebhook(req, body, backendtest.WebhookID("evt_env"))
 		return deliver(t, fs, req)
 	}
 	label := func(envelope map[string]any) map[string]any { return envelope["environment"].(map[string]any) }

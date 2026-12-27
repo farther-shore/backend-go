@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-// Every error this SDK returns is one of three types, each with a typed
+// Every error this SDK returns is one of four types, each with a typed
 // [ErrorCode] where it has one:
 //
 //   - [*Error]: a request is refused, a caller or permission is missing, or
@@ -13,6 +13,7 @@ import (
 //   - [*UsageError]: usage passed to [Context.Report] or a [StreamMeter] is
 //     malformed.
 //   - [*ReportError]: usage was well formed but was not recorded.
+//   - [*WebhookVerificationError]: [VerifyWebhook] did not accept a delivery.
 //
 // Match a type with [errors.As], and an [*Error] code with [errors.Is]:
 //
@@ -30,7 +31,8 @@ type Error struct {
 	Status  int
 	Message string
 	// Details are extra string fields merged into the response body. A
-	// route_unknown error names the routeId that was not served.
+	// route_unknown error names the routeId that was not served, and a refused
+	// signature may carry a [SignatureRefusalReason] as its reason.
 	Details map[string]string
 	// RequiredPermission is the permission a permission_denied error was
 	// raised for. It is not sent in the response.

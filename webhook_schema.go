@@ -68,7 +68,7 @@ var (
 
 // knownWebhookEvent validates the envelope of a known event type and builds
 // the event handed to its handler.
-func knownWebhookEvent(envelope webhookEnvelope, fields map[string]webhookFieldKind, delivery webhookDelivery) (*WebhookEvent, bool) {
+func knownWebhookEvent(envelope webhookEnvelope, fields map[string]webhookFieldKind, signedAt time.Time) (*WebhookEvent, bool) {
 	var createdAt, businessID string
 	if json.Unmarshal(envelope.CreatedAt, &createdAt) != nil || createdAt == "" {
 		return nil, false
@@ -114,7 +114,7 @@ func knownWebhookEvent(envelope webhookEnvelope, fields map[string]webhookFieldK
 		BusinessID:  businessID,
 		Environment: Environment{EnvironmentLabel: label, IsProduction: environmentID == nil},
 		Data:        envelope.Data,
-		SignedAt:    delivery.signedAt,
+		SignedAt:    signedAt,
 	}, true
 }
 
@@ -145,5 +145,3 @@ func webhookFieldValid(kind webhookFieldKind, value any) bool {
 	}
 	return false
 }
-
-// webhookSecretCache holds the signing secrets loaded with the secret key.

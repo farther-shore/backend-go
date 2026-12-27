@@ -1,8 +1,5 @@
 # Farther Shore Backend SDK for Go
 
-> [!WARNING]
-> **Currently broken — not suitable for production use yet.** This SDK has not yet been updated for Farther Shore's platform signatures v2 cutover and will reject live gateway requests and webhooks. Use [`@farthershore/backend`](https://www.npmjs.com/package/@farthershore/backend) (`0.32.0+`) for production backends until v2 support lands here.
-
 [![Go Reference](https://pkg.go.dev/badge/github.com/farther-shore/backend-go.svg)](https://pkg.go.dev/github.com/farther-shore/backend-go)
 [![Build Status](https://github.com/farther-shore/backend-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/farther-shore/backend-go/actions/workflows/ci.yml?query=branch%3Amain)
 
@@ -21,8 +18,6 @@ walks through a service from install to deploy.
 
 This is the backend SDK: it runs inside your API, on your customers' requests.
 It is not a client for the Farther Shore management API.
-
-Terminal post-stream delivery failures emit one warning through the client logger, even when every waiting caller has cancelled. Warnings identify the lane and error code and omit request bodies.
 
 ## Contents
 
@@ -48,15 +43,18 @@ Terminal post-stream delivery failures emit one warning through the client logge
 - **Fiber adapter:** Go 1.26 or later, with Fiber v3.
 
 Any router built on `net/http` works with the core module alone, including the
-standard `ServeMux`, chi and gorilla/mux.
+standard `ServeMux`, chi, gorilla/mux and Echo. See [Frameworks](#frameworks).
 
 ## Installation
 
 In a project that uses Go modules:
 
 ```sh
-go get github.com/farther-shore/backend-go
+go get github.com/farther-shore/backend-go@latest
 ```
+
+Use version 0.5.0 or newer. Older versions check a signature Farther Shore no
+longer sends, so they refuse every request and webhook.
 
 The package is named `backend`. Import it under that name:
 
@@ -67,8 +65,8 @@ import backend "github.com/farther-shore/backend-go"
 Add an adapter only if you use its framework:
 
 ```sh
-go get github.com/farther-shore/backend-go/gin    # package backendgin
-go get github.com/farther-shore/backend-go/fiber  # package backendfiber
+go get github.com/farther-shore/backend-go/gin@latest    # package backendgin
+go get github.com/farther-shore/backend-go/fiber@latest  # package backendfiber
 ```
 
 ## Quick start
@@ -115,7 +113,9 @@ func createWidget(fsc *backend.Context, w http.ResponseWriter, r *http.Request) 
 `fs` is the client: create one and share it. `fsc` is the verified request,
 a `*backend.Context`. A request that did not come through the gateway never
 reaches `createWidget`: the middleware answers it with `401` and
-`{"error":"missing_signature"}`. Verification cannot be turned off.
+`{"error":"missing_signature"}`. Verification cannot be turned off. There
+are no keys to download or rotate: the SDK carries the public keys it trusts,
+and each request says which secret key it was signed for.
 
 ## The verified request
 
@@ -123,15 +123,17 @@ reaches `createWidget`: the middleware answers it with `401` and
 each one it lets through. Read it with `backend.FromContext(r.Context())`, or
 wrap a handler with `fs.Handler` to receive it as an argument.
 
-| Field           | What it holds                                                                    |
-| --------------- | -------------------------------------------------------------------------------- |
-| `Principal`     | The caller: `OrgID` plus one `Subject`, a member or a service account. Or `nil`. |
-| `Permissions`   | The caller's permissions. `nil` holds no permission.                             |
-| `Roles`         | The caller's role keys, for display and audit.                                   |
-| `Environment`   | The environment the request was made in.                                         |
-| `RequestID`     | The request's id across the platform, for logs and support.                      |
-| `RouteID`       | The route the gateway matched.                                                   |
-| `SignedContext` | The subscription, plan and subscriber the request is served under.               |
+| Field              | What it holds                                                                    |
+| ------------------ | -------------------------------------------------------------------------------- |
+| `Principal`        | The caller: `OrgID` plus one `Subject`, a member or a service account. Or `nil`. |
+| `Permissions`      | The caller's permissions. `nil` holds no permission.                             |
+| `Roles`            | The caller's role keys, for display and audit.                                   |
+| `Environment`      | The environment the request was made in.                                         |
+| `RequestID`        | The request's id across the platform, for logs and support.                      |
+| `RouteID`          | The route the gateway matched.                                                   |
+| `ReportURL`        | Where usage is reported once the response has started. The gateway signed it.    |
+| `EnvironmentEpoch` | The version of the environment. One deleted and created again has another.       |
+| `SignedContext`    | The subscription, plan and subscriber the request is served under.               |
 
 A `Subject` has a `Kind` (`backend.SubjectKindMember` or
 `backend.SubjectKindService`). A member has a `MemberID` and a `Via`
@@ -192,15 +194,28 @@ signed request, so it can be trusted to choose where data lives.
 | `Branch`       | `nil`                               | The git branch, or `nil` when none known. |
 | `IsProduction` | `true`                              | `false`                                   |
 
-To limit a client to some environments, pass `backend.WithEnvironments` one or
-more of `backend.Production()`, `backend.Preview(slugOrID)` and
-`backend.AllPreviews()`. A request or webhook for any other environment is
-refused with `environment_mismatch` and never reaches a handler. The limit can
-only narrow what the secret key serves.
+To bind a process to one deployment, name its backend and its environment. The
+client then loads that deployment's configuration alone, and refuses a request
+or webhook for any other backend, environment or version of the environment:
 
 ```go
-fs, err := backend.New(backend.WithEnvironments(backend.Production()))
+fs, err := backend.New(
+	backend.WithBackend("api"), // the backend's slug or id
+	backend.WithEnvironment(backend.Production()),
+)
 ```
+
+`backend.Preview(name)` selects a preview instead, by its name, slug or id. It
+never selects more than one environment: there is no wildcard, `Preview` never
+selects production, and a name that fits two previews (one's name is another's
+slug) selects neither, so their requests are refused with `environment_mismatch`.
+`backend.WithEnvironment` can be used without `backend.WithBackend` to refuse
+every other environment with `environment_mismatch`; it only narrows what the
+secret key serves. `backend.WithBackend` needs an environment beside it.
+
+What a client serves is fixed by its first configuration load. If a later load
+says otherwise, its answer is not used, and every request is refused with
+`environment_mismatch` until a load names the same deployment again.
 
 To give each environment its own database, keep one connection string per
 environment slug (or per `Branch`, for database branches that follow git) and
@@ -230,14 +245,29 @@ it went:
   the response as signed headers. The gateway reads and removes them. No
   network call is made.
 - `backend.TransportPostStream`: after the response has started, such as from
-  a goroutine that outlives the handler, usage is delivered with one call,
-  retried on failure. Delivery stops at `ctx`'s deadline, but not when `ctx` is
-  merely cancelled: a caller that disconnects is still billed.
+  a goroutine that outlives the handler, usage is delivered with one call to
+  `fsc.ReportURL`, retried on failure. `Report` waits for the answer until `ctx`
+  ends, then returns a `*backend.ReportError` that wraps `ctx.Err()`. The
+  delivery itself goes on: a caller that disconnects is still billed.
 
 A request reports through exactly one of the two, so pass everything a request
 used to a single `Report` call, or use the stream meter. An error means the
-usage was **not** recorded: a `*backend.UsageError` means it was malformed, and
-a `*backend.ReportError` means it was well formed but not delivered.
+usage is not known to be recorded: a `*backend.UsageError` means it was
+malformed, and a `*backend.ReportError` that it was well formed but not
+delivered, or not yet when the wait ended.
+
+Two things follow from usage riding the response headers:
+
+- **Keep those headers out of your logs.** They carry a credential for your
+  business, which the gateway checks and removes before the response reaches
+  your customer. Middleware of yours that logs or traces response headers
+  sees them first: leave out every header `backend.IsPlatformHeader` names.
+- **Do not wrap the middleware in something that replaces the response.**
+  `http.TimeoutHandler` gives the handler a private copy of the headers and
+  discards it on a timeout, so usage reported as headers is lost while
+  `Report` says it was sent. Put a deadline on the request instead, with
+  `http.NewResponseController(w).SetWriteDeadline` or the server's own
+  timeouts.
 
 ### After the response: streaming
 
@@ -263,8 +293,14 @@ func complete(fsc *backend.Context, w http.ResponseWriter, r *http.Request) erro
 early and still reports what was added. A route must declare post-stream
 billing for usage reported after the response starts to be recorded;
 `meter.Warning()` is non-empty when it does not. `http.Flusher` and
-`http.Hijacker` keep working through the middleware, so server-sent events and
-WebSocket upgrades are unaffected.
+`http.Hijacker` keep working through the middleware, so
+server-sent events and WebSocket upgrades are unaffected, and so does the
+server's fast file copy behind `io.Copy` and `http.ServeContent`.
+
+When the handler returns with the response already started, the middleware
+delivers the meter's usage in the background. On a host that stops your
+process as soon as the response is sent, end the meter yourself first; see
+[Functions and per-request hosts](#functions-and-per-request-hosts).
 
 ### Units only
 
@@ -277,14 +313,15 @@ _, err := fsc.Report(r.Context(), backend.Usage{UnitsConsumed: map[string]string
 
 ### Background usage: no request
 
-> **Not available yet.** This SDK does not yet read the report address from a
-> verified request, so its reports cannot reach the platform. Background usage
-> reporting works only in the Node SDK for now.
-
 Some usage has no request behind it: a running sandbox, stored data, a nightly
 job. Declare it in your business with `fs.backgroundUsage()`, save the
-customer's `SubscriberID` and the report address when they start the work, and
-report while it runs:
+customer's `SubscriberID` and the report address from the request that starts
+the work, and report while it runs:
+
+```go
+sandbox.SubscriberID = fsc.SignedContext.SubscriberID
+sandbox.ReportURL = fsc.ReportURL
+```
 
 ```go
 minute := time.Now().Truncate(time.Minute)
@@ -304,8 +341,8 @@ if result.Stop {
 }
 ```
 
-`ReportURL` is the report address of one of the customer's requests. The amount
-is what `Report` takes: units, a measurement, or both. It is drawn from the same
+`ReportURL` is `fsc.ReportURL` of any of the customer's requests. The amount is
+what `Report` takes: units, a measurement, or both. It is drawn from the same
 balance and counted against the same limits as the customer's requests. The work
 has already happened, so a report is counted even when nothing is left, and
 `Stop` tells you to end the work. `StopReason` is a
@@ -335,11 +372,12 @@ fs, err := backend.New(
 ```
 
 The middleware answers deliveries on `backend.WebhookPath` (`/_fs/webhooks`)
-itself, so there is no route to add and no signing secret to configure: the
-client loads the signing secret with your secret key. It reads the raw body
-before any framework parses it, then checks that the delivery was signed by
-Farther Shore within the last five minutes, and that it is for your business
-and for an environment your key serves. Only then does a handler run.
+itself, so there is no route to add and no signing secret to configure:
+deliveries are signed the way requests are. It reads the raw body before any
+framework parses it, then checks that the delivery was signed by Farther Shore
+for your secret key within the last 60 seconds, and that it is for your
+business and for an environment this client serves. Only then does a handler
+run. Farther Shore signs each redelivery anew.
 
 | Event type constant                                                       | Data struct                 |
 | ------------------------------------------------------------------------- | --------------------------- |
@@ -362,6 +400,12 @@ with a `backend.WebhookVerificationReason`: `400 missing_headers`, or `401`
 with `invalid_timestamp`, `timestamp_out_of_tolerance` or
 `no_matching_signature`.
 
+To log or count deliveries that never reach a handler, pass
+`backend.WithRejectedWebhookHandler`, which receives a
+`backend.WebhookRejection` with the reason for each refusal, and
+`backend.WithDuplicateWebhookHandler`. They only observe: a panic in one is
+swallowed and never changes the answer.
+
 **A delivery can arrive more than once,** and a redelivery can reach another
 replica. Make handlers safe to repeat, or give the client a
 `backend.WebhookStore` backed by storage your replicas share: a redelivered
@@ -369,6 +413,20 @@ event is then acknowledged as `duplicate` without running its handler again.
 
 ```go
 fs, err := backend.New(backend.WithWebhookStore(store))
+```
+
+To receive deliveries without a client, such as in a separate worker, check
+the signature with `backend.VerifyWebhook`. It makes no network call, and
+leaves it to you to check the business and environment it returns:
+
+```go
+verified, err := backend.VerifyWebhook(secretKey, backend.WebhookRequest{
+	Header: func(name string) (string, bool) { return r.Header.Get(name), r.Header.Get(name) != "" },
+	Body:   body, // the raw bytes, before any parsing
+})
+if err != nil {
+	return err // a *backend.WebhookVerificationError
+}
 ```
 
 In tests, `platform.Webhook(eventType, data)` builds a signed delivery. See
@@ -380,7 +438,79 @@ In tests, `platform.Webhook(eventType, data)` builds a signed delivery. See
 
 The [quick start](#quick-start) is the `net/http` integration. Mount
 `fs.Middleware` once, outside every route the gateway calls, so it also covers
-requests that match no route.
+requests that match no route. Mounting it again further in, or using
+`fs.Handler` inside it, verifies nothing twice.
+
+Mount it before anything that reads the request body. A body that a handler
+in front already read is answered `400 raw_body_unavailable` when the request
+declares its length. A body sent with no `Content-Length` (chunked, or over
+HTTP/2 without one) and read in front of the middleware cannot be told from a
+request with no body, so the SDK verifies an empty one.
+
+Put your panic-recovery middleware outside `fs.Middleware`. The SDK lets a
+panic pass through, after it has closed the response to further usage, so a
+recovery middleware further out answers it as usual.
+
+A failed request is not billed. When a handler panics before its response
+starts, or returns an error that is answered as a `500` (through
+`fs.Handler`, or through Fiber's error handler), the usage it had reported and
+its open stream meter are dropped: the caller got no result. A refusal such as
+`403 permission_denied` and a status your handler chose, a `404` say, keep the
+usage. Once the response has started nothing is dropped. A framework with no
+adapter gets the same with `Context.Abandon` in place of `Context.Finish`.
+
+### chi
+
+chi middleware is `net/http` middleware, and chi runs it before it looks for a
+route, so `Use` covers unmatched paths too:
+
+```go
+router := chi.NewRouter()
+router.Use(fs.Middleware)
+router.Get("/v1/widgets/{id}", func(w http.ResponseWriter, r *http.Request) {
+	fsc, err := backend.RequirePrincipal(backend.FromContext(r.Context()))
+	if err != nil {
+		backend.WriteError(w, err)
+		return
+	}
+	fmt.Fprint(w, fsc.Principal.OrgID, chi.URLParam(r, "id"))
+})
+```
+
+### gorilla/mux
+
+Wrap the router; do not `Use` the middleware. gorilla runs `Use` middleware
+only for a request that matched a route, so an unsigned request for an unknown
+path would get a 404 without being checked.
+
+```go
+router := mux.NewRouter()
+router.HandleFunc("/v1/widgets/{id}", getWidget).Methods(http.MethodGet)
+http.ListenAndServe(":8080", fs.Middleware(router))
+```
+
+### Echo
+
+Wrap the Echo instance, in v4 and v5 alike, and read the verified request
+from the request's context. An error you return goes to Echo's own error
+handler, which knows nothing of the SDK's errors, so answer those with
+`backend.WriteError`:
+
+```go
+e := echo.New()
+e.GET("/v1/widgets/:id", func(c *echo.Context) error { // echo.Context in v4
+	fsc, err := backend.RequirePrincipal(backend.FromContext(c.Request().Context()))
+	if err != nil {
+		backend.WriteError(c.Response(), err)
+		return nil
+	}
+	return c.String(http.StatusOK, fsc.Principal.OrgID)
+})
+http.ListenAndServe(":8080", fs.Middleware(e))
+```
+
+The chi, gorilla/mux and Echo recipes are tested against those routers on
+every change.
 
 ### Gin
 
@@ -412,6 +542,16 @@ func newRouter(fs *backend.Client) *gin.Engine {
 The middleware leaves the body readable, so binding works as usual.
 `backendgin.Abort` answers an SDK error the way `backend.WriteError` does.
 
+- Read the verified request with `backendgin.FromContext(c)` or
+  `backend.FromContext(c.Request.Context())`. `backend.FromContext(c)` compiles
+  but returns nil.
+- Gin answers a trailing-slash or fixed-path redirect before any middleware
+  runs, so an unsigned request for such a path gets a redirect, not a 401. No
+  handler runs. To have every request verified first, turn the redirects off:
+  `router.RedirectTrailingSlash = false` and `router.RedirectFixedPath = false`.
+- Mounting the middleware twice, or wrapping the engine in `fs.Middleware` as
+  well, verifies a request once.
+
 ### Fiber
 
 ```go
@@ -436,11 +576,21 @@ func newApp(fs *backend.Client) *fiber.App {
 }
 ```
 
-Two things differ in Fiber. Send a metered stream with
-`backendfiber.SendStreamWriter` rather than `c.SendStreamWriter`, so its usage
-is reported when the stream ends. And Fiber limits request bodies to 4 MiB by
-default and answers a larger one itself; raise `BodyLimit` if your routes
-accept more (the platform allows up to 10 MiB).
+Fiber differs in a few ways:
+
+- **Streams.** Send a metered stream with `backendfiber.SendStreamWriter`
+  rather than `c.SendStreamWriter`, so its usage is reported when the stream
+  ends. With plain `c.SendStreamWriter` the meter has already ended by the
+  time the writer runs, and usage added inside it is refused.
+- **Body limit.** Fiber limits request bodies to 4 MiB by default and answers
+  a larger one itself, before any middleware; raise `BodyLimit` if your routes
+  accept more (the platform allows up to 10 MiB).
+- **Errors.** A `*backend.Error` a handler returns is answered in the SDK's
+  shape. Any other error goes to your app's `ErrorHandler`, unlike
+  `fs.Handler` on `net/http`, which answers it `500 internal_error`.
+- **Context.** Read the verified request with `backendfiber.FromContext(c)`.
+  `backend.FromContext(c)` compiles but returns nil; pass it `c.Context()`.
+- Mounting the middleware twice verifies a request once.
 
 ### Other frameworks
 
@@ -453,7 +603,27 @@ verified `*backend.Context` or a `*backend.Error`. Then remove the request's
 platform headers (`backend.IsPlatformHeader`), and tell the context how the
 response went: `Finish()` when the handler has returned, and
 `ResponseStarted()` when the response has begun but the handler keeps running.
-Answer `backend.WebhookPath` with `fs.HandleWebhook`.
+After answering a request that did not verify, pass the error to
+`fs.LogRefusal` so the reason is in your logs.
+
+Before you read a body, call `fs.CheckSignature(ctx, &request)` with the same
+`backend.Request`, its body still unset. It proves the signature from the
+headers alone, so nothing is buffered for a sender without a valid one, and
+`VerifyRequest` then does not repeat the work. `fs.VerifyHTTP` does both for a
+`net/http` request.
+
+Before you verify, check whether the request is a webhook: when
+`fs.PublicPath(path) == backend.WebhookPath`, answer it with
+`fs.HandleWebhook`. Compare the public path, not the path as received, which
+still has the prefix `backend.WithBasePath` names.
+
+### gRPC and Connect
+
+Not supported as streams. The middleware reads a whole request body before the
+handler runs, so a client-streaming or bidirectional call would wait for the
+client to finish, and a refusal is a JSON body with an HTTP status, not a gRPC
+status. A unary Connect call served over `net/http` verifies like any other
+POST.
 
 ## Configuration
 
@@ -461,32 +631,62 @@ Every option is set in code. **Only the secret key comes from the
 environment**: `backend.New` reads `FS_SECRET_KEY` (`backend.SecretKeyEnv`)
 when `backend.WithSecretKey` is not given, and reads nothing else.
 
-| Option                      | Type                                 | Default                          | Purpose                                                              |
-| --------------------------- | ------------------------------------ | -------------------------------- | -------------------------------------------------------------------- |
-| `WithSecretKey`             | `string`                             | `FS_SECRET_KEY`                  | The business's secret key, `fsrt_live_…` or `fsrt_test_…`.           |
-| `WithAPIURL`                | `string`                             | the production Farther Shore API | The Farther Shore API. Set it only to test against another platform. |
-| `WithHTTPClient`            | `*http.Client`                       | `http.DefaultClient`             | The client the SDK calls the Farther Shore API with.                 |
-| `WithLogger`                | `*slog.Logger`                       | `slog.Default()`                 | Where the SDK logs. `nil` is a configuration error.                  |
-| `WithNonceStore`            | `backend.NonceStore`                 | in memory, this process only     | Where accepted request ids are remembered, for replay protection.    |
-| `WithEnvironments`          | `...EnvironmentSelector`             | every environment the key serves | Limits the client to some environments.                              |
-| `WithWebhookHandler`        | `WebhookEventType`, `WebhookHandler` | none                             | Handles one event type.                                              |
-| `WithUnknownWebhookHandler` | `WebhookHandler`                     | none                             | Handles event types newer than this SDK.                             |
-| `WithWebhookStore`          | `backend.WebhookStore`               | none: every delivery runs        | Remembers handled events across redeliveries.                        |
-| `WithWebhookSecrets`        | `...string`                          | loaded with the secret key       | Verifies webhooks with explicit signing secrets instead.             |
-| `WithInstanceID`            | `string`                             | none                             | Names this process in the health status it reports.                  |
+| Option                        | Type                                              | Default                          | Purpose                                                                         |
+| ----------------------------- | ------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
+| `WithSecretKey`               | `string`                                          | `FS_SECRET_KEY`                  | The business's secret key, `fsrt_live_…` or `fsrt_test_…`.                      |
+| `WithAPIURL`                  | `string`                                          | the production Farther Shore API | The Farther Shore API. Set it only to test against another platform.            |
+| `WithHTTPClient`              | `*http.Client`                                    | `http.DefaultClient`             | The client the SDK calls the Farther Shore API with.                            |
+| `WithLogger`                  | `*slog.Logger`                                    | `slog.Default()`                 | Where the SDK logs. `nil` is a configuration error.                             |
+| `WithNonceStore`              | `backend.NonceStore`                              | in memory, this process only     | Where accepted request ids are remembered, for replay protection.               |
+| `WithBackend`                 | `string`                                          | the one the key selects          | Binds the client to one backend. Needs `WithEnvironment`.                       |
+| `WithEnvironment`             | `EnvironmentSelector`                             | every environment the key serves | Limits the client to one environment.                                           |
+| `WithBasePath`                | `string`                                          | none                             | The path of this backend's origin, such as `/api`, when your host passes it on. |
+| `WithWebhookHandler`          | `WebhookEventType`, `WebhookHandler`              | none                             | Handles one event type.                                                         |
+| `WithUnknownWebhookHandler`   | `WebhookHandler`                                  | none                             | Handles event types newer than this SDK.                                        |
+| `WithWebhookStore`            | `backend.WebhookStore`                            | none: every delivery runs        | Remembers handled events across redeliveries.                                   |
+| `WithRejectedWebhookHandler`  | `func(context.Context, WebhookRejection)`         | none                             | Observes deliveries that were refused.                                          |
+| `WithDuplicateWebhookHandler` | `func(context.Context, string, WebhookEventType)` | none                             | Observes deliveries of an event already handled.                                |
+| `WithTrustedRoots`            | `...PlatformRoot`                                 | `PinnedPlatformRoots()`          | Trusts a test platform's signatures instead. For tests only.                    |
+| `WithInstanceID`              | `string`                                          | none                             | Names this process in the health status it reports.                             |
 
 `backend.New` makes no network call and returns an `*backend.Error` for a
 missing or malformed key (`missing_token`, `invalid_token`) or an option it
 cannot honour (`invalid_configuration`). The client loads its configuration on
 the first request and refreshes it when it goes stale. Call `fs.Ready(ctx)` at
-startup to load it eagerly and fail fast on a rejected key.
+startup to load it eagerly and fail fast on a rejected key; it stops waiting
+when `ctx` ends.
+
+**Checking your routes.** `fs.ReadyWithRoutes` does what `fs.Ready` does and
+also compares the routes this process serves with the ones your business
+declares. It confirms declared routes that were waiting for a backend to serve
+them, and reports a difference to Farther Shore:
+
+```go
+report, err := fs.ReadyWithRoutes(ctx,
+	backend.Route{Method: http.MethodPost, Path: "/v1/widgets"},
+	backend.Route{Method: http.MethodGet, Path: "/v1/widgets/{id}"},
+)
+if err != nil {
+	return err // the configuration did not load
+}
+if !report.InSync {
+	slog.Warn("this process does not serve exactly the declared routes")
+}
+```
+
+`http.ServeMux` cannot list its routes, so name them. With an adapter, pass
+`backendgin.Routes(router)...` or `backendfiber.Routes(app)...`. A comparison
+that could not be reported is in `report.ReportError` and never stops startup.
 
 **Logging.** The SDK writes to the `*slog.Logger` you give it and never prints.
-It logs at `Warn` when a signed request names a route this backend does not
-serve and when a stream meter is used on a route without post-stream billing,
-and at `Error` when usage could not be delivered after the response or a
-webhook handler failed. Records carry `request_id`, `route_id`, `webhook_id`,
-`event_type` and `error` attributes where they apply.
+It logs at `Warn` when a request is refused (with its `code`, `reason` and
+`message`), when a signed request names a route this backend does not serve,
+when a stream meter is used on a route without post-stream billing, and when
+usage could not be delivered after the response, once per request even if every
+caller has stopped waiting. It logs at `Error` when a webhook handler or your
+`backend.WebhookStore` failed.
+Records carry `request_id`, `route_id`, `webhook_id`, `event_type` and `error`
+attributes where they apply, and never a header's value, a key or a body.
 
 **Timeouts and retries** are fixed. Usage delivered after the response is
 retried up to three times (after 100, 250 and 500 ms, or as `Retry-After`
@@ -494,22 +694,31 @@ asks, up to 10 s) on a network error, `429` or `5xx`, with 10 s per attempt.
 An accepted batch owns its delivery with a 70 s total timeout. Caller contexts
 only bound how long Report waits; cancellation or a deadline does not discard
 the batch. Shutdown waits for accepted batches, including their batching window.
-Loading the configuration has a 10 s deadline, the gateway's public keys 5 s,
-and the webhook signing secrets 5 s.
+Loading the configuration has a 10 s deadline. While the cached configuration is
+still usable, a request waits at most 2 s for a refresh that is due, or that a
+newer policy version asks for, and goes on with the cached one if it fails. After
+a due refresh fails, the next attempt waits 30 s. The cached configuration stays
+usable for 5 minutes after its refresh was due.
+
+Two answers are never ignored this way: the platform rejects the secret key
+(`invalid_token`), or answers for another deployment (`environment_mismatch`).
+From then on every request is refused, even while the cached configuration is
+fresh, until a load succeeds. Each request tries one.
 
 ## Errors
 
-Every error the SDK returns is one of three types:
+Every error the SDK returns is one of four types:
 
 ```
 error
 ├── *backend.Error        a request is refused, or the client cannot start: Code, Status, Message
 ├── *backend.UsageError   usage passed to Report or a stream meter is malformed: Code, Message
-└── *backend.ReportError  usage was well formed but not recorded: Transport, Reason, and the platform's
-                          own Code, Message and Status when it refused the delivery
+├── *backend.ReportError  usage was well formed but not recorded: Transport, Reason, and the platform's
+│                         own Code, Message and Status when it refused the delivery
+└── *backend.WebhookVerificationError  VerifyWebhook did not accept a delivery: Reason, Detail
 ```
 
-Each has `Unwrap`, so `errors.Is` and `errors.As` reach the cause, such as a
+The first three have `Unwrap`, so `errors.Is` and `errors.As` reach the cause, such as a
 network error or `context.DeadlineExceeded`. An `*backend.Error` also matches
 another `*backend.Error` with the same code, so branch on a code with
 `errors.Is`:
@@ -532,54 +741,67 @@ returns a code's status. Every code is a `backend.ErrorCode` constant, named
 `ErrorCode` plus the code in Go casing (`backend.ErrorCodeRouteUnknown`). The
 same codes and statuses are used by every Farther Shore backend SDK.
 
-| Code                          | Status | Meaning                                                                       |
-| ----------------------------- | ------ | ----------------------------------------------------------------------------- |
-| `missing_signature`           | 401    | The request carries no gateway signature.                                     |
-| `malformed_signature`         | 401    | A signature header is missing or cannot be decoded.                           |
-| `unknown_key_id`              | 401    | The request was signed with a key the gateway does not publish.               |
-| `jwks_unavailable`            | 401    | The client could not load its configuration or the gateway's public keys.     |
-| `bad_signature`               | 401    | The signature does not match: the request was changed after signing.          |
-| `body_hash_mismatch`          | 401    | The body is not the one the gateway signed, or could not be read.             |
-| `route_mismatch`              | 401    | The request is for another business or backend.                               |
-| `clock_skew`                  | 401    | The signature is just outside the window. Check the host's clock.             |
-| `expired_signature`           | 401    | The signature is older than five minutes.                                     |
-| `replayed_nonce`              | 401    | This exact request was already accepted, or the replay store failed.          |
-| `body_too_large`              | 413    | The body is over 10 MiB.                                                      |
-| `environment_mismatch`        | 401    | The request is for an environment this client or key does not serve.          |
-| `environment_unknown`         | 401    | The signed environment is not one of the business's environments.             |
-| `missing_token`               | 401    | No secret key was given (returned by `New`).                                  |
-| `invalid_token`               | 401    | The secret key is malformed, or the platform rejected it.                     |
-| `context_unverified`          | 401    | No verified request: the middleware is not mounted, or the caller is invalid. |
-| `principal_required`          | 401    | The request is verified but carries no caller.                                |
-| `member_subject_required`     | 403    | The route is for members, and the caller is a service account.                |
-| `service_subject_required`    | 403    | The route is for service accounts, and the caller is a member.                |
-| `surface_not_allowed`         | 403    | The request came through a surface the route does not allow.                  |
-| `route_unknown`               | 403    | Signed correctly, but this backend does not serve the route yet.              |
-| `permission_denied`           | 403    | The caller lacks a required permission.                                       |
-| `invalid_json`                | 400    | The request body is not the JSON the handler expected.                        |
-| `internal_error`              | 500    | The handler returned an error that is not the SDK's own.                      |
-| `webhook_secrets_unavailable` | 503    | The webhook signing secrets could not be loaded.                              |
-| `webhook_secret_missing`      | 503    | No webhook signing secret covers this key.                                    |
-| `method_not_allowed`          | 405    | A webhook delivery was not a `POST`.                                          |
-| `payload_too_large`           | 413    | A webhook body is over 1 MiB.                                                 |
-| `raw_body_unavailable`        | 400    | A webhook body could not be read.                                             |
-| `invalid_envelope`            | 400    | A webhook body is not a valid event.                                          |
-| `business_mismatch`           | 401    | A webhook is for another business.                                            |
-| `store_unavailable`           | 503    | The `WebhookStore` failed, so the delivery is asked again later.              |
-| `in_flight`                   | 503    | Another delivery of the event is being handled.                               |
-| `handler_error`               | 500    | The webhook handler returned an error or panicked.                            |
-| `invalid_meter_key`           | none   | A `UsageError`: a meter, measure or dimension name is invalid.                |
-| `invalid_meter_value`         | none   | A `UsageError`: a value is negative, too large or inconsistent.               |
-| `invalid_units_consumed`      | none   | A `UsageError`: a `UnitsConsumed` key or amount is invalid.                   |
-| `invalid_background_usage`    | none   | A `UsageError`: a `BackgroundUsage` field is missing or malformed.            |
-| `invalid_configuration`       | none   | Returned by `New` for an option it cannot honour.                             |
+A refused signature can say more in `Details["reason"]`, which is also in the
+answer: `{"error":"unknown_key_id","reason":"key_not_authorized"}`. It is a
+`backend.SignatureRefusalReason`:
+
+| Reason                  | With code           | What to do                                                           |
+| ----------------------- | ------------------- | -------------------------------------------------------------------- |
+| `key_not_authorized`    | `unknown_key_id`    | The request is for another secret key. Check that yours is current.  |
+| `unknown_platform_root` | `bad_signature`     | This release does not trust the signer. Upgrade the SDK.             |
+| `certificate_expired`   | `expired_signature` | The signer's certificate is outside its validity. Check the clock.   |
+| `certificate_invalid`   | `bad_signature`     | The signer's certificate is malformed or forged. Refuse and move on. |
+
+| Code                          | Status | Meaning                                                                                |
+| ----------------------------- | ------ | -------------------------------------------------------------------------------------- |
+| `missing_signature`           | 401    | The request carries no gateway signature.                                              |
+| `malformed_signature`         | 401    | A signature header is missing or cannot be decoded.                                    |
+| `unknown_key_id`              | 401    | The request was signed for a secret key other than this one.                           |
+| `jwks_unavailable`            | 401    | The client could not load its configuration.                                           |
+| `bad_signature`               | 401    | The signature does not match: the request was changed, or the gateway did not sign it. |
+| `body_hash_mismatch`          | 401    | The body is not the one the gateway signed, or could not be read.                      |
+| `route_mismatch`              | 401    | The request is for another business or backend.                                        |
+| `clock_skew`                  | 401    | Not returned since 0.5.0; see `expired_signature`.                                     |
+| `expired_signature`           | 401    | The signature is older than 60 seconds, or from the future. Check the host's clock.    |
+| `replayed_nonce`              | 401    | This exact request was already accepted, or the replay store failed.                   |
+| `body_too_large`              | 413    | The body is over 10 MiB.                                                               |
+| `environment_mismatch`        | 401    | The request is for an environment this client or key does not serve.                   |
+| `environment_unknown`         | 401    | The signed environment is not one of the business's environments.                      |
+| `missing_token`               | 401    | No secret key was given (returned by `New`).                                           |
+| `invalid_token`               | 401    | The secret key is malformed, or the platform rejected it.                              |
+| `context_unverified`          | 401    | No verified request: the middleware is not mounted, or the caller is invalid.          |
+| `principal_required`          | 401    | The request is verified but carries no caller.                                         |
+| `member_subject_required`     | 403    | The route is for members, and the caller is a service account.                         |
+| `service_subject_required`    | 403    | The route is for service accounts, and the caller is a member.                         |
+| `surface_not_allowed`         | 403    | The request came through a surface the route does not allow.                           |
+| `route_unknown`               | 403    | Signed correctly, but this backend does not serve the route yet.                       |
+| `permission_denied`           | 403    | The caller lacks a required permission.                                                |
+| `invalid_json`                | 400    | The request body is not the JSON the handler expected.                                 |
+| `internal_error`              | 500    | The handler returned an error that is not the SDK's own.                               |
+| `webhook_secrets_unavailable` | 503    | Not returned since 0.5.0: webhooks need no signing secret.                             |
+| `webhook_secret_missing`      | 503    | Not returned since 0.5.0: webhooks need no signing secret.                             |
+| `method_not_allowed`          | 405    | A webhook delivery was not a `POST`.                                                   |
+| `payload_too_large`           | 413    | A webhook body is over 1 MiB.                                                          |
+| `raw_body_unavailable`        | 400    | The request or webhook body was read before the SDK saw it.                            |
+| `invalid_envelope`            | 400    | A webhook body is not a valid event.                                                   |
+| `business_mismatch`           | 401    | A webhook is for another business.                                                     |
+| `store_unavailable`           | 503    | The `WebhookStore` failed, so the delivery is asked again later.                       |
+| `in_flight`                   | 503    | Another delivery of the event is being handled.                                        |
+| `handler_error`               | 500    | The webhook handler returned an error or panicked.                                     |
+| `invalid_meter_key`           | none   | A `UsageError`: a meter, measure or dimension name is invalid.                         |
+| `invalid_meter_value`         | none   | A `UsageError`: a value is negative, too large or inconsistent.                        |
+| `invalid_units_consumed`      | none   | A `UsageError`: a `UnitsConsumed` key or amount is invalid.                            |
+| `invalid_background_usage`    | none   | A `UsageError`: a `BackgroundUsage` field is missing or malformed.                     |
+| `invalid_configuration`       | none   | Returned by `New` for an option it cannot honour.                                      |
 
 ## Testing
 
 Package `backendtest` stands in for Farther Shore, so tests need no network
-and no real key. Its `Platform` serves the configuration and keys the client
-loads, signs requests the way the gateway does, builds signed webhooks, and
-records usage.
+and no real key. Its `Platform` serves the configuration the client loads,
+signs requests and webhooks the way Farther Shore does, and records usage. Each
+platform signs under a root key of its own, and `platform.Client()` returns a
+client that trusts it. A signature made by a test platform is refused by every
+other client.
 
 ```go
 func TestCreateWidget(t *testing.T) {
@@ -608,10 +830,12 @@ func TestCreateWidget(t *testing.T) {
   `backendtest.Service(org, serviceAccount, keyID, permissions...)`, or no
   option for a request with no caller.
 - **Signing overrides.** `backendtest.At(time)`, `RequestID`, `Route`,
-  `SignedBody` (a body changed after signing) and `Environment(id)`.
+  `Backend`, `SignedBody` (a body changed after signing), `Environment(id)`,
+  `Epoch(n)` (another version of the environment) and `ForSecretKey(key)` (a
+  request signed for another secret key).
 - **Environments.** Start the platform with `backendtest.WithPreview(id)` or
   `WithPreviewBranch(id, slug, branch)`; `ProductionOnly()` makes the key
-  serve production alone.
+  serve production alone. `platform.AddPreview(id)` adds one later.
 - **Usage.** `backendtest.HeaderUsage(header)` reads usage that rode the
   response. `platform.Reports()` returns usage delivered after the response;
   `platform.FailNextReports(n)` and `platform.DelayReports(d)` inject failures
@@ -619,8 +843,13 @@ func TestCreateWidget(t *testing.T) {
 - **Webhooks.** `platform.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data)`
   returns a signed delivery to serve through your router, with options such as
   `backendtest.WebhookID(id)` to model a redelivery and
-  `backendtest.WebhookEnvironment(id)`. `backendtest.SignWebhook` signs one by
-  hand.
+  `backendtest.WebhookEnvironment(id)`. `platform.SignWebhook(req, body)` signs
+  one you built by hand.
+- **Your own client.** To build the client yourself, pass
+  `backend.WithTrustedRoots(platform.Root())`,
+  `backend.WithHTTPClient(platform.HTTPClient())`,
+  `backend.WithAPIURL(platform.URL)` and
+  `backend.WithSecretKey(backendtest.SecretKey)`.
 
 ## Concurrency and deployment
 
@@ -630,8 +859,8 @@ takes a `context.Context`.
 
 **One large server.** Verification runs in parallel on every core. With its
 configuration loaded, verifying a request waits on no shared lock and makes no
-network call, except to refresh after a new route, environment or policy
-version appears, and to refresh the gateway's public keys every five minutes.
+network call, except to refresh its configuration when it goes stale or when a
+verified request names a new route, environment or policy version.
 
 **Many replicas.** The client keeps nothing a replica cannot rebuild, so any
 replica can serve any request and replicas can be added or stopped at any
@@ -639,10 +868,10 @@ time. Two things are per process unless you share them:
 
 - **Replay protection.** Each signed request is accepted once. The default
   store remembers request ids in this process only, so a captured request
-  could be replayed once against each other replica within its five-minute
+  could be replayed once against each other replica within its one-minute
   window. Pass a store every replica shares. It must remember each id for
-  `backend.NonceRetention` (605 seconds: two replay windows plus the clock-skew
-  allowance); a shorter retention reopens a replay window. If the store returns
+  `backend.NonceRetention` (70 seconds: the 60-second window plus 5 seconds of
+  clock difference on each side); a shorter retention reopens a replay window. If the store returns
   an error, the request is refused, never waved through.
 
   ```go
@@ -657,7 +886,7 @@ time. Two things are per process unless you share them:
   ```
 
   Back `setIfAbsent` with your store's atomic set-if-absent with an expiry
-  (for example `SET key 1 NX EX 605`), and pass the store with
+  (for example `SET key 1 NX EX 70`), and pass the store with
   `backend.WithNonceStore`. `fs.ReplayProtection()` then returns
   `backend.ReplayModeShared` instead of `backend.ReplayModeSingleInstance`.
 
@@ -667,13 +896,55 @@ time. Two things are per process unless you share them:
 **Probes and shutdown.**
 
 - Liveness: any route outside the middleware, such as `/healthz`.
-- Readiness: `fs.IsReady()` is true once the configuration has loaded. Until
+- Readiness: call `fs.Ready(ctx)` or `fs.ReadyWithRoutes(ctx, routes...)` at
+  startup. `fs.IsReady()` is true once the configuration has loaded. Until
   then the replica refuses every request.
 - Shutdown: stop the HTTP server first (`server.Shutdown(ctx)`), then call
   `fs.Shutdown(ctx)`, which waits for usage still being delivered. Give the
   process a termination grace period longer than that.
 - `backend.WithInstanceID` names the replica in the health status it reports;
   a pod or host name is a good value.
+
+### Functions and per-request hosts
+
+Some hosts stop or freeze your process once the response is sent: a function
+platform, or a container platform that only gives you CPU while a request is
+being served. Nothing may be left running in the background there.
+
+- **Usage reported before the response starts** rides the response headers
+  and needs nothing more.
+- **A streamed response** must end its meter before the handler returns.
+  `End` waits for the delivery, and the detached context keeps it going when
+  the caller has gone:
+
+  ```go
+  _, err := meter.End(context.WithoutCancel(r.Context()))
+  ```
+
+- **`fsc.Report` after the response has started** already waits for the
+  delivery; give it a context that outlives the caller in the same way.
+- **Anything else still being delivered** (a meter the handler left open, a
+  report made from a goroutine) is waited for by `fs.Flush`. Call it as the
+  last step before the handler returns. It leaves the client open for the
+  next request, unlike `Shutdown`, and returns the context's error if the
+  deadline comes first:
+
+  ```go
+  ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+  defer cancel()
+  if err := fs.Flush(ctx); err != nil {
+  	log.Printf("usage still being delivered: %v", err)
+  }
+  ```
+
+- **Replay protection** is per process, so share a nonce store as described
+  above: a host that starts a process per request remembers nothing.
+- If the host puts an adapter between its event and `net/http`, check that the
+  path and query reach your handler exactly as sent. The signature covers
+  those bytes.
+
+If your platform has a mode that keeps CPU available between requests, that
+mode needs none of this.
 
 ## Versioning and support
 

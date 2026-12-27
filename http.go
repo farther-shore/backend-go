@@ -16,7 +16,7 @@ import (
 
 // Middleware verifies every request before it reaches next. A request that
 // fails is answered with the error's status and the JSON body
-// {"error": "<code>"}; next is not called.
+// {"error": "<code>"}, and logged as a warning; next is not called.
 //
 // For a request that passes, the middleware attaches the verified [Context]
 // (read it with [FromContext]), removes the inbound x-fs-* headers so the
@@ -34,7 +34,7 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if path, _ := Target(r); path == WebhookPath {
+		if path, _ := Target(r); c.PublicPath(path) == WebhookPath {
 			c.ServeWebhook(w, r)
 			return
 		}
@@ -42,12 +42,22 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 		verified, err := c.VerifyHTTP(r, writer)
 		if err != nil {
 			WriteError(w, err)
+			c.LogRefusal(err)
 			return
 		}
-		// Deferred so it also runs when the handler panics. After it, usage can
-		// no longer be attached to this response.
-		defer verified.Finish() //nolint:contextcheck // delivery outlives the request on purpose
+		// Deferred so it also runs when the handler panics, which drops the
+		// usage: the caller got no result. After it, usage can no longer be
+		// attached to this response.
+		returned := false
+		defer func() { //nolint:contextcheck // delivery outlives the request on purpose
+			if returned {
+				verified.Finish()
+				return
+			}
+			verified.Abandon()
+		}()
 		next.ServeHTTP(writer.public(), r.WithContext(NewContext(r.Context(), verified)))
+		returned = true
 	})
 }
 
@@ -72,6 +82,10 @@ func (c *Client) Handler(handler HandlerFunc, options ...RequireOption) http.Han
 			err = handler(verified, w, r)
 		}
 		if err != nil {
+			// An error that is answered as a 500 is a failure, not a result.
+			if unhandled(err) {
+				FromContext(r.Context()).Abandon() //nolint:contextcheck // as in Middleware: delivery outlives the request on purpose
+			}
 			WriteError(w, err)
 		}
 	}))
@@ -99,6 +113,17 @@ func WriteError(w http.ResponseWriter, err error) {
 // way.
 func ErrorResponse(err error) (status int, body map[string]string) {
 	return errorResponse(err)
+}
+
+// unhandled reports whether err is answered as 500 internal_error: neither a
+// refusal the SDK wrote nor a malformed body.
+func unhandled(err error) bool {
+	var refused *Error
+	if errors.As(err, &refused) && refused.Status != 0 {
+		return false
+	}
+	_, body := errorResponse(err)
+	return body[wire.FieldError] == string(ErrorCodeInternalError)
 }
 
 func errorResponse(err error) (int, map[string]string) {
@@ -163,22 +188,20 @@ func (c *Client) VerifyHTTP(r *http.Request, response ResponseHeaders) (*Context
 		},
 		Response: response,
 	}
-	// A request that cannot verify on its headers alone is refused before any
-	// of its body is read.
-	if err := c.preflight(request.Header); err != nil {
+	// A request whose headers do not carry a valid signature is refused
+	// before any of its body is read.
+	if err := c.CheckSignature(r.Context(), &request); err != nil {
 		return nil, err
 	}
-	{
-		if BodyHashExempt(r.Header.Get(wire.HeaderContentType)) {
-			request.BodyExempt = true
-		} else {
-			body, err := ReadBody(r.Body, r.ContentLength)
-			if err != nil {
-				return nil, err
-			}
-			request.Body = body
-			r.Body = io.NopCloser(bytes.NewReader(body))
+	if BodyHashExempt(r.Header.Get(wire.HeaderContentType)) {
+		request.BodyExempt = true
+	} else {
+		body, err := ReadBody(r.Body, r.ContentLength)
+		if err != nil {
+			return nil, err
 		}
+		request.Body = body
+		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 	verified, err := c.VerifyRequest(r.Context(), request)
 	if err != nil {
@@ -202,21 +225,41 @@ func IsPlatformHeader(name string) bool {
 
 // ReadBody reads a request body for verification, stopping at
 // [MaxBodyBytes]. A larger body returns a body_too_large [*Error] without
-// being buffered. Pass the declared content length, or -1 when unknown.
+// being buffered, and so does a body an [http.MaxBytesReader] placed in front
+// of the SDK cut short. Pass the declared content length, or -1 when unknown.
 func ReadBody(body io.Reader, contentLength int64) ([]byte, error) {
 	tooLarge := newError(ErrorCodeBodyTooLarge, "request body exceeds the %d-byte limit", MaxBodyBytes)
 	if contentLength > MaxBodyBytes {
 		return nil, tooLarge
 	}
 	if body == nil || body == http.NoBody {
+		// A declared length with nothing behind it is a body something read
+		// and replaced before the SDK ran.
+		if contentLength > 0 {
+			return nil, newError(ErrorCodeRawBodyUnavailable,
+				"request body is %d bytes short of its declared length; read it only after the SDK has verified it", contentLength)
+		}
 		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(body, MaxBodyBytes+1))
 	if err != nil {
+		// A limit the host set below the platform's is still a body that is
+		// too large, not one that was tampered with.
+		var limited *http.MaxBytesError
+		if errors.As(err, &limited) {
+			return nil, newError(ErrorCodeBodyTooLarge, "request body exceeds the host's %d-byte limit: %w", limited.Limit, err)
+		}
 		return nil, newError(ErrorCodeBodyHashMismatch, "request body could not be read: %w", err)
 	}
 	if len(data) > MaxBodyBytes {
 		return nil, tooLarge
+	}
+	// Fewer bytes than were declared, with no read error, is a body that
+	// something read before the SDK did. Verifying what is left would accept
+	// a body added to a request that was signed as having none.
+	if int64(len(data)) < contentLength {
+		return nil, newError(ErrorCodeRawBodyUnavailable,
+			"request body is %d bytes short of its declared length; read it only after the SDK has verified it", contentLength-int64(len(data)))
 	}
 	return data, nil
 }
@@ -291,6 +334,18 @@ func (w *responseWriter) Set(headers map[string]string) bool {
 	return true
 }
 
+func (w *responseWriter) Unset(names ...string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.started {
+		return false
+	}
+	for _, name := range names {
+		w.ResponseWriter.Header().Del(name)
+	}
+	return true
+}
+
 func (w *responseWriter) WriteHeader(status int) {
 	// 1xx responses leave the headers open, except 101, which is final.
 	if status >= 200 || status == http.StatusSwitchingProtocols {
@@ -307,6 +362,13 @@ func (w *responseWriter) Write(data []byte) (int, error) {
 func (w *responseWriter) Flush() {
 	w.start()
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// ReadFrom keeps the fast copy the server offers (sendfile for a file) when a
+// handler serves with io.Copy or http.ServeContent.
+func (w *responseWriter) ReadFrom(source io.Reader) (int64, error) {
+	w.start()
+	return io.Copy(w.ResponseWriter, source)
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

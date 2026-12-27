@@ -3,7 +3,6 @@ package backend
 import (
 	"bytes"
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -24,9 +23,11 @@ type legacyTransport func(*http.Request) (*http.Response, error)
 func (f legacyTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 	t.Helper()
-	seed := make([]byte, ed25519.SeedSize)
-	key := ed25519.NewKeyFromSeed(seed)
-	jwk := wire.JWK{Kty: "OKP", Crv: "Ed25519", Kid: "legacy-test", X: base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), D: base64.RawURLEncoding.EncodeToString(seed)}
+	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	public := func(private ed25519.PrivateKey) string {
+		return wire.EncodePublicKey(private.Public().(ed25519.PublicKey))
+	}
 	logs := new(bytes.Buffer)
 	transport := legacyTransport(func(r *http.Request) (*http.Response, error) {
 		var body any
@@ -36,13 +37,8 @@ func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 				"business": map[string]string{"id": "biz_test", "slug": "test"}, "backend": map[string]string{"id": "be_test", "slug": "backend", "name": "Backend"}, "backendIds": []string{"be_test"},
 				"environments": []any{map[string]any{"id": nil, "slug": "production", "name": "production", "kind": "production", "branch": nil}},
 				"environment":  map[string]any{"id": nil, "kind": "test", "scope": "all", "accepts": map[string]any{"production": true, "nonProduction": "all"}},
-				"verification": map[string]any{"required": true, "jwksUrl": "https://platform.test" + wire.JWKSPath, "clockSkewSeconds": 5, "replayWindowSeconds": 300},
 				"metering":     map[string]any{"enabled": true, "endpoint": wire.MeteringEventsPath, "credential": "fsrt_test_legacy", "allowedMeters": []string{}, "allowedRoutes": []string{}, "perEventMax": 0},
 				"transport":    map[string]any{"mode": "direct", "runner": nil}, "routes": []any{map[string]string{"id": "route_test", "method": "POST", "path": "/", "backendId": "be_test"}}, "policyVersion": "pv_1", "lock": map[string]any{"surfaceHash": "sha256:test", "lockVersion": 1}, "refreshAfterSeconds": 3600}
-		case wire.JWKSPath:
-			public := jwk
-			public.D = ""
-			body = map[string]any{"keys": []wire.JWK{public}}
 		default:
 			t.Errorf("unexpected SDK delivery: %s", r.URL.Path)
 		}
@@ -52,7 +48,7 @@ func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(data)), Request: r}, nil
 	})
-	client, err := New(WithSecretKey("fsrt_test_legacy"), WithAPIURL("https://platform.test"), WithHTTPClient(&http.Client{Transport: transport}), WithLogger(slog.New(slog.NewTextHandler(logs, nil))))
+	client, err := New(WithSecretKey("fsrt_test_legacy"), WithTrustedRoots(PlatformRoot{KeyID: "legacy-root", PublicKey: public(root)}), WithAPIURL("https://platform.test"), WithHTTPClient(&http.Client{Transport: transport}), WithLogger(slog.New(slog.NewTextHandler(logs, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,12 +58,17 @@ func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	sig, err := wire.Sign(wire.CanonicalString(wire.SigningInput{Method: "POST", Path: "/v1/analytics", BodyHash: wire.EmptyBodySHA256, RequestID: "req_legacy", Timestamp: now, BusinessID: "biz_test", BackendID: "be_test", RouteID: "route_test", PolicyVersion: "pv_1", ContextHash: wire.HashBody([]byte(contextHeader))}), jwk)
+	certificate, err := wire.Certificate{Purpose: wire.PurposeRequest, KeyID: "legacy-test", PublicKey: public(key), NotBefore: now - 60, NotAfter: now + 60, RootKeyID: "legacy-root"}.Issue(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := wire.SignedRequest{Method: "POST", Path: "/v1/analytics", BodyHash: wire.EmptyBodySHA256, RequestID: "req_legacy", Timestamp: now, BusinessID: "biz_test", BackendID: "be_test", EnvironmentEpoch: 1, RouteID: "route_test", PolicyVersion: "pv_1", ContextHash: wire.HashBody([]byte(contextHeader)), KeyIDs: []string{wire.SecretKeyID("fsrt_test_legacy")}, ReportURL: "https://platform.test/_fs/usage/reports"}
+	canonical, err := signed.Canonical("legacy-test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest("POST", "/v1/analytics", nil)
-	for name, value := range map[string]string{wire.HeaderSignature: sig, wire.HeaderKeyID: jwk.Kid, wire.HeaderRequestID: "req_legacy", wire.HeaderTimestamp: strconv.FormatInt(now, 10), wire.HeaderBusinessID: "biz_test", wire.HeaderBackendID: "be_test", wire.HeaderRouteID: "route_test", wire.HeaderPolicyVersion: "pv_1", wire.HeaderBodyHash: wire.EmptyBodySHA256, wire.HeaderContext: contextHeader, wire.HeaderEnvironmentID: ""} {
+	for name, value := range map[string]string{wire.HeaderSignature: wire.SignText(key, canonical), wire.HeaderCertificate: certificate, wire.HeaderKeyIDs: signed.KeyIDs[0], wire.HeaderEnvironmentEpoch: "1", wire.HeaderReportURL: signed.ReportURL, wire.HeaderRequestID: "req_legacy", wire.HeaderTimestamp: strconv.FormatInt(now, 10), wire.HeaderBusinessID: "biz_test", wire.HeaderBackendID: "be_test", wire.HeaderRouteID: "route_test", wire.HeaderPolicyVersion: "pv_1", wire.HeaderBodyHash: wire.EmptyBodySHA256, wire.HeaderContext: contextHeader, wire.HeaderEnvironmentID: ""} {
 		req.Header.Set(name, value)
 	}
 	return client, req, logs

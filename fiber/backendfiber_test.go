@@ -2,8 +2,11 @@ package backendfiber_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"sort"
@@ -298,5 +301,244 @@ func TestMeterIsReportedForStreamsSentAnotherWay(t *testing.T) {
 	usage, ok := backendtest.HeaderUsage(res.Header)
 	if !ok || usage["jobs"]["jobs"] != 3 {
 		t.Errorf("usage on the response = %v, %v; the meter was dropped", usage, ok)
+	}
+}
+
+func TestRefusedRequestsAreLoggedOnce(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	var logs bytes.Buffer
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(platform.Client(backend.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))))
+	app.Get("/v1/me", backendfiber.Require(), func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
+	send := func(options ...backendtest.SignOption) {
+		req, _ := http.NewRequest("GET", "http://example.test/v1/me", nil)
+		platform.Sign(req, options...)
+		if _, err := app.Test(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	send(backendtest.ForSecretKey("fsrt_test_other"))
+	if got := logs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "reason=key_not_authorized") {
+		t.Errorf("logged %q, want one warning with the reason", got)
+	}
+	logs.Reset()
+	send()
+	if logs.Len() != 0 {
+		t.Errorf("a verified request without a caller was logged: %q", logs.String())
+	}
+}
+
+func TestRoutes(t *testing.T) {
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error { return c.Next() })
+	handler := func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) }
+	app.Post("/v1/widgets", handler)
+	app.Get("/v1/widgets/:id<int>", handler)
+	app.Get("/v1/reports/:year?", handler)
+	app.Get("/v1/files/*", handler)
+	app.Head("/v1/probe", handler)
+	want := map[backend.Route]bool{
+		{Method: "POST", Path: "/v1/widgets"}: true, {Method: "GET", Path: "/v1/widgets/:id"}: true,
+		{Method: "GET", Path: "/v1/reports/:year"}: true, {Method: "GET", Path: "/v1/files/**"}: true,
+		{Method: "HEAD", Path: "/v1/probe"}: true,
+	}
+	check := func(when string) {
+		t.Helper()
+		got := map[backend.Route]bool{}
+		for _, route := range backendfiber.Routes(app) {
+			got[route] = true
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s: Routes = %v, want %v", when, got, want)
+		}
+	}
+	check("before serving")
+	// Fiber registers its own HEAD routes when it starts.
+	req, _ := http.NewRequest("GET", "http://example.test/v1/files/a", nil)
+	if _, err := app.Test(req); err != nil {
+		t.Fatal(err)
+	}
+	check("while serving")
+}
+
+func TestABackendServedUnderABasePath(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(platform.Client(backend.WithBasePath("/api"))))
+	app.Post("/api/v1/widgets", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	request, _ := http.NewRequest("POST", "http://example.test/v1/widgets", http.NoBody)
+	platform.Sign(request)
+	webhook := platform.Webhook(backend.WebhookEventTypePaymentFailed, map[string]any{"invoiceId": "in_1"})
+	for _, arrived := range []*http.Request{request, webhook} {
+		arrived.URL.Path = "/api" + arrived.URL.Path
+		arrived.RequestURI = ""
+		res, err := app.Test(arrived)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != fiber.StatusOK {
+			t.Errorf("%s got %d", arrived.URL.Path, res.StatusCode)
+		}
+	}
+}
+
+// Mounting the middleware on the app and again on a group verifies the
+// request once: the second pass finds it verified and lets it through.
+func TestMountingTwiceVerifiesOnce(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(fs))
+	group := app.Group("/v1", backendfiber.Middleware(fs))
+	group.Get("/me", backendfiber.Require(), func(c fiber.Ctx) error {
+		usage := backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}}
+		if _, err := backendfiber.FromContext(c).Report(c.Context(), usage); err != nil {
+			return err
+		}
+		return c.SendStatus(fiber.StatusNoContent)
+	})
+
+	req, _ := http.NewRequest("GET", "http://example.test/v1/me", nil)
+	platform.Sign(req, backendtest.Member("org_1", "mem_1"))
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != fiber.StatusNoContent {
+		body, _ := io.ReadAll(res.Body)
+		t.Fatalf("got %d %s, want 204", res.StatusCode, body)
+	}
+	if usage, ok := backendtest.HeaderUsage(res.Header); !ok || usage["jobs"]["jobs"] != 1 {
+		t.Errorf("usage on the response = %v, %v", usage, ok)
+	}
+
+	unsigned, _ := http.NewRequest("GET", "http://example.test/v1/me", nil)
+	res, err = app.Test(unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != fiber.StatusUnauthorized {
+		t.Errorf("an unsigned request got %d, want 401", res.StatusCode)
+	}
+}
+
+// With StreamRequestBody, Fiber meets its BodyLimit only when the body is
+// read. The answer stays 413, in the SDK's shape, not a signature refusal.
+func TestAStreamedBodyOverTheAppsLimitIsAnswered413(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 1024})
+	app.Use(backendfiber.Middleware(platform.Client()))
+	app.Post("/v1/upload", func(c fiber.Ctx) error {
+		t.Error("the handler ran for a body over the limit")
+		return nil
+	})
+	conn := serve(t, app)
+	defer conn.Close()
+
+	req, _ := http.NewRequest("POST", conn.URL+"/v1/upload", struct{ io.Reader }{bytes.NewReader(bytes.Repeat([]byte("x"), 64*1024))})
+	req.Header.Set("Content-Type", "application/json")
+	platform.Sign(req, backendtest.Member("org_1", "mem_1"), backendtest.SignedBody(bytes.Repeat([]byte("x"), 64*1024)))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body), `"`+string(backend.ErrorCodeBodyTooLarge)+`"`) {
+		t.Errorf("got %d %s, want 413 body_too_large", res.StatusCode, body)
+	}
+}
+
+// With StreamRequestBody, a middleware that reads the stream before the SDK
+// leaves nothing behind it. Verifying nothing in its place would accept a
+// body added to a request that was signed as having none.
+func TestAStreamedBodyReadBeforeTheMiddlewareIsRefused(t *testing.T) {
+	platform := backendtest.NewPlatform(t)
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(func(c fiber.Ctx) error {
+		if stream := c.Request().BodyStream(); stream != nil {
+			_, _ = io.Copy(io.Discard, stream)
+		}
+		return c.Next()
+	})
+	app.Use(backendfiber.Middleware(platform.Client()))
+	app.Post("/v1/widgets", func(c fiber.Ctx) error {
+		t.Error("the handler ran for a body that was never verified")
+		return nil
+	})
+	conn := serve(t, app)
+	defer conn.Close()
+
+	added := bytes.Repeat([]byte("x"), 64*1024)
+	req, _ := http.NewRequest("POST", conn.URL+"/v1/widgets", bytes.NewReader(added))
+	req.Header.Set("Content-Type", "application/json")
+	platform.Sign(req, backendtest.Member("org_1", "mem_1"), backendtest.SignedBody(nil))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"`+string(backend.ErrorCodeRawBodyUnavailable)+`"`) {
+		t.Errorf("got %d %s, want 400 raw_body_unavailable", res.StatusCode, body)
+	}
+}
+
+// usageAfter sends one signed request to a route that reports usage and then
+// ends the way outcome says.
+func usageAfter(t *testing.T, outcome func(c fiber.Ctx) error) (status int, onResponse bool, reports int) {
+	t.Helper()
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(fs))
+	app.Get("/v1/widgets", func(c fiber.Ctx) error {
+		verified := backendfiber.FromContext(c)
+		if _, err := verified.Report(c.Context(), backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}}); err != nil {
+			t.Error(err)
+		}
+		if err := verified.MeterStream().Add(backend.Usage{Meter: "tokens", Values: map[string]int64{"n": 3}}); err != nil {
+			t.Error(err)
+		}
+		return outcome(c)
+	})
+	req, _ := http.NewRequest("GET", "http://example.test/v1/widgets", nil)
+	platform.Sign(req, backendtest.Member("org_1", "mem_1", "widgets:read"))
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, onResponse = backendtest.HeaderUsage(res.Header)
+	return res.StatusCode, onResponse, len(platform.Reports())
+}
+
+// An error the app's handler answers as a 500 gave the caller no result, so
+// the usage reported before it is not billed.
+func TestAnErrorAnsweredAs500DropsTheUsage(t *testing.T) {
+	status, onResponse, reports := usageAfter(t, func(fiber.Ctx) error { return io.ErrUnexpectedEOF })
+	if status != fiber.StatusInternalServerError || onResponse || reports != 0 {
+		t.Errorf("status %d, usage on the response = %v, reports afterwards = %d; want 500 and none", status, onResponse, reports)
+	}
+}
+
+// A refusal, and a status the app chose, are answers: the usage stays.
+func TestAnAnswerKeepsTheUsage(t *testing.T) {
+	outcomes := map[int]func(c fiber.Ctx) error{
+		fiber.StatusForbidden: func(c fiber.Ctx) error {
+			return backend.RequirePermission(backendfiber.FromContext(c), "billing:read")
+		},
+		fiber.StatusNotFound: func(fiber.Ctx) error { return fiber.ErrNotFound },
+		fiber.StatusConflict: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusConflict) },
+	}
+	for want, outcome := range outcomes {
+		status, onResponse, _ := usageAfter(t, outcome)
+		if status != want || !onResponse {
+			t.Errorf("status %d, usage on the response = %v; want %d with usage", status, onResponse, want)
+		}
 	}
 }

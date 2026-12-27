@@ -23,8 +23,8 @@ type BackgroundUsage struct {
 	// SubscriberID is the customer: SignedContext.SubscriberID of one of
 	// their requests.
 	SubscriberID string
-	// ReportURL is where to report: the address your customers call, with
-	// the path /_fs/usage/reports.
+	// ReportURL is where to report: [Context.ReportURL] of one of the
+	// customer's requests. Store it with the work.
 	ReportURL string
 	// EventID is your id for this usage, the same on every retry. A repeated
 	// id is counted once, so derive it from the work and the period it covers.

@@ -31,6 +31,9 @@ const (
 	logKeyWebhookID = "webhook_id"
 	logKeyEventType = "event_type"
 	logKeyError     = "error"
+	logKeyCode      = "code"
+	logKeyReason    = "reason"
+	logKeyMessage   = "message"
 )
 
 // Client verifies requests and reports usage for one backend. Create one
@@ -53,17 +56,23 @@ type Client struct {
 	bootstrap *bootstrapClient
 	limiter   *refreshLimiter
 
-	jwksOnce sync.Once
-	jwks     *jwksClient
+	// roots are the platform roots signatures are checked against, and keyID
+	// is the id signatures name this client's secret key by.
+	roots []wire.Root
+	keyID string
 
 	retryDelays []time.Duration
 	pending     deliveries
 
-	webhooks     webhookConfig
-	webhookCache webhookSecretCache
+	webhooks webhookConfig
 
-	// serving limits the client to some environments; empty means no limit.
-	serving   []EnvironmentSelector
+	// backendTarget and environment name the one deployment this client is
+	// bound to. environment alone limits the client to that environment; its
+	// zero value is no limit.
+	backendTarget string
+	environment   EnvironmentSelector
+	// basePath is the prefix the app receives and the gateway does not sign.
+	basePath  string
 	configErr error
 }
 
@@ -95,9 +104,10 @@ func WithNonceStore(store NonceStore) Option {
 }
 
 // WithLogger sets the logger the client writes to: warnings, such as a signed
-// request for a route this backend does not serve, and errors, such as usage
-// that could not be delivered or a webhook handler that failed. The default
-// is [slog.Default]. Pass slog.New(slog.DiscardHandler) to discard them.
+// request for a route this backend does not serve, a request that was refused,
+// or usage that could not be delivered, and errors, such as a webhook handler or
+// [WebhookStore] that failed. The default is [slog.Default]. Pass
+// slog.New(slog.DiscardHandler) to discard them.
 func WithLogger(logger *slog.Logger) Option {
 	return func(c *Client) {
 		if logger == nil {
@@ -125,6 +135,7 @@ func New(options ...Option) (*Client, error) {
 		logger:      slog.Default(),
 		now:         time.Now,
 		limiter:     newRefreshLimiter(),
+		roots:       wireRoots(PinnedPlatformRoots()),
 		retryDelays: []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond},
 	}
 	for _, option := range options {
@@ -132,6 +143,10 @@ func New(options ...Option) (*Client, error) {
 	}
 	if c.configErr != nil {
 		return nil, c.configErr
+	}
+	if c.backendTarget != "" && c.environment.kind == 0 {
+		return nil, newError(ErrorCodeInvalidConfiguration,
+			"WithBackend needs WithEnvironment beside it: together they name the one deployment this client serves")
 	}
 	if !c.secretKeySet {
 		c.secretKey = os.Getenv(SecretKeyEnv)
@@ -150,9 +165,15 @@ func New(options ...Option) (*Client, error) {
 	if c.nonces == nil {
 		c.nonces = NewMemoryNonceStore()
 	}
-	request := map[string]string{wire.FieldSDKVersion: Version, wire.FieldSDKLanguage: wire.SDKLanguage}
+	c.keyID = wire.SecretKeyID(c.secretKey)
+	request := map[string]any{wire.FieldSDKVersion: Version, wire.FieldSDKLanguage: wire.SDKLanguage}
 	if c.instanceID != "" {
 		request[wire.FieldInstanceID] = c.instanceID
+	}
+	if c.backendTarget != "" {
+		request[wire.FieldTarget] = map[string]string{
+			wire.FieldBackend: c.backendTarget, wire.FieldEnvironment: c.environment.target(),
+		}
 	}
 	body, _ := json.Marshal(request)
 	c.bootstrap = &bootstrapClient{
@@ -161,6 +182,9 @@ func New(options ...Option) (*Client, error) {
 		request:   body,
 		http:      c.http,
 		now:       c.now,
+		hasTarget: c.backendTarget != "",
+
+		dueDeadline: refreshDeadline,
 	}
 	return c, nil
 }
@@ -178,9 +202,12 @@ func (c *Client) ReplayProtection() ReplayMode {
 
 // Ready loads the client's configuration and tells the platform this process
 // is ready to serve. Calling it is optional; it turns a bad secret key into a
-// startup error instead of a failure on the first request.
+// startup error instead of a failure on the first request. It returns when ctx
+// ends, even if the configuration has not loaded by then.
+//
+// Use [Client.ReadyWithRoutes] to also check the routes this process serves.
 func (c *Client) Ready(ctx context.Context) error {
-	if _, err := c.bootstrap.get(); err != nil {
+	if _, err := c.bootstrap.get(ctx); err != nil {
 		return err
 	}
 	c.reportHealth(ctx, wire.HealthReady)
@@ -202,6 +229,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	c.reportHealth(ctx, wire.HealthStopping)
 	return nil
 }
+
+// Flush waits for usage still being delivered and leaves the client open,
+// so it can be called after every request. Use it on a host that stops the
+// process once a response is sent, as the last step before returning. It
+// returns ctx's error if ctx ends first; the deliveries carry on regardless.
+func (c *Client) Flush(ctx context.Context) error { return c.pending.wait(ctx) }
 
 // spawnDelivery registers work synchronously, including its batching window.
 func (c *Client) spawnDelivery(run func() func()) {
@@ -263,18 +296,72 @@ func (c *Client) reportHealth(ctx context.Context, status string) {
 	if c.instanceID != "" {
 		payload[wire.FieldInstanceID] = c.instanceID
 	}
-	body, _ := json.Marshal(payload)
-	ctx, cancel := context.WithTimeout(ctx, healthDeadline)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+wire.HealthPath, bytes.NewReader(body))
+	// Best effort: a health report that fails never stops the process.
+	_ = c.postRuntime(ctx, wire.HealthPath, payload)
+}
+
+// postRuntime tells the platform something about this process.
+func (c *Client) postRuntime(ctx context.Context, path string, payload any) error {
+	body, err := marshalJSON(payload)
 	if err != nil {
-		return
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, runtimeReportDeadline)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+path, bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
 	req.Header.Set(wire.HeaderAuthorization, wire.BearerPrefix+c.secretKey)
 	req.Header.Set(wire.HeaderContentType, wire.ContentTypeJSON)
-	if res, err := c.http.Do(req); err == nil {
-		_ = res.Body.Close()
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
 	}
+	_ = res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("the platform returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+// CheckSignature proves, from the headers alone, that the gateway signed this
+// request for this client's key and business and that the signature has not
+// expired. It reads no body, so an adapter runs it before it buffers one: a
+// sender with no valid signature then costs nothing but its headers. req.Body
+// is not looked at.
+//
+// It is the first half of [Client.VerifyRequest], which must still run with
+// the body and does not repeat the work done here. [Client.VerifyHTTP] calls
+// both.
+func (c *Client) CheckSignature(ctx context.Context, req *Request) error {
+	// A request that lacks a signature is refused before the configuration
+	// loads, so it never causes a call to the platform.
+	headers, err := readSignedHeaders(req.Header)
+	if err != nil {
+		return err
+	}
+	snapshot, err := c.bootstrap.get(ctx)
+	if err != nil {
+		return err
+	}
+	if headers.request.BusinessID != snapshot.identity.businessID {
+		return newError(ErrorCodeRouteMismatch, "signed business-id does not match this backend's business")
+	}
+	path := c.PublicPath(req.Path)
+	signed := headers.request
+	signed.Method, signed.Path, signed.Query = req.Method, path, req.RawQuery
+	signed.ContextHash = wire.HashBody([]byte(headers.context))
+	refusal := wire.VerifyRequest(signed, wire.Proof{
+		Signature: headers.signature, Certificate: headers.certificate, BodyHash: signed.BodyHash,
+		KeyID: c.keyID, Roots: c.roots, Now: c.now(),
+	})
+	if refusal != wire.Accepted {
+		return refuseSignature(refusal, req.RawQuery)
+	}
+	headers.request = signed
+	req.checked = &checkedSignature{method: req.Method, path: path, rawQuery: req.RawQuery, headers: headers}
+	return nil
 }
 
 // VerifyRequest verifies that a request was signed by the gateway and has not
@@ -284,42 +371,44 @@ func (c *Client) reportHealth(ctx context.Context, status string) {
 // Most backends use [Client.Middleware] or a framework adapter, which call
 // this for you.
 func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, error) {
-	if err := c.preflight(req.Header); err != nil {
-		return nil, err
-	}
-	config, err := c.bootstrap.get()
+	// A request that lacks a signature is refused before the configuration
+	// loads, so it never causes a call to the platform.
+	headers, err := readSignedHeaders(req.Header)
 	if err != nil {
 		return nil, err
 	}
-	c.jwksOnce.Do(func() {
-		c.jwks = newJWKSClient(config.Verification.JWKSURL, c.http, c.now)
-	})
+	snapshot, err := c.bootstrap.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	config := snapshot.config
+	req.Path = c.PublicPath(req.Path)
 	v := &verifier{
+		identity:      snapshot.identity,
 		environments:  config.Environments,
 		accepts:       config.accepts(),
-		serving:       c.serving,
-		businessID:    config.Business.ID,
-		backendIDs:    config.backendSet,
+		serving:       c.environment,
+		resolved:      c.backendTarget != "",
 		routeIDs:      config.routeSet,
 		policyVersion: config.PolicyVersion,
-		clockSkew:     config.Verification.ClockSkewSeconds,
-		replayWindow:  config.Verification.ReplayWindowSeconds,
-		keys:          c.jwks.getKey,
+		keyID:         c.keyID,
+		roots:         c.roots,
 		nonces:        c.nonces,
 		limiter:       c.limiter,
 		refresh:       c.bootstrap.refresh,
+		briefly:       c.bootstrap.refreshBriefly,
 		age:           c.bootstrap.ageSeconds,
 		now:           c.now,
 		warn:          func(message string) { c.logger.Warn(message) },
 	}
-	verified, err := v.verify(ctx, req)
+	verified, err := v.verify(ctx, req, headers)
 	if err != nil {
 		return nil, err
 	}
 	verified.client = c
 	verified.reporter = &reporter{
 		spawn:     c.spawnDelivery,
-		onWarn:    func(message string) { c.logger.Warn(message) },
+		onWarn:    func(message string) { c.warnRequest(verified, message) },
 		secretKey: c.secretKey,
 		method:    req.Method,
 		path:      req.Path,
@@ -336,24 +425,30 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 	return verified, nil
 }
 
-// preflight refuses a request that cannot possibly verify, using only its
-// headers: no signature, a required header missing, or a timestamp outside
-// the window. Adapters run it before reading the body and the client runs it
-// before loading its configuration, so such a request costs no memory and no
-// call to the platform.
-func (c *Client) preflight(header func(string) (string, bool)) error {
-	if header == nil {
-		return newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
+// warnRequest logs a warning about one verified request.
+func (c *Client) warnRequest(verified *Context, message string) {
+	c.logger.Warn(message, slog.String(logKeyRequestID, verified.RequestID), slog.String(logKeyRouteID, verified.RouteID))
+}
+
+// LogRefusal logs a request that did not verify, as one warning with the
+// error's code, its reason when it has one, and its message. The caller sees
+// only the code and reason, so this is where to find out what was wrong.
+//
+// The middleware and the framework adapters call it after they have answered;
+// call it yourself only when integrating a framework that has no adapter. It
+// never logs a header's value, a key or a body.
+func (c *Client) LogRefusal(err error) {
+	code, attributes := ErrorCodeInternalError, []any{}
+	message := err.Error()
+	var refused *Error
+	if errors.As(err, &refused) {
+		code, message = refused.Code, refused.Message
+		if reason := refused.Details[wire.FieldReason]; reason != "" {
+			attributes = append(attributes, slog.String(logKeyReason, reason))
+		}
 	}
-	h, err := readSignedHeaders(header)
-	if err != nil {
-		return err
-	}
-	window, skew := int64(wire.ReplayWindowSeconds), int64(wire.ClockSkewSeconds)
-	if snapshot := c.bootstrap.current.Load(); snapshot != nil {
-		window, skew = snapshot.config.Verification.ReplayWindowSeconds, snapshot.config.Verification.ClockSkewSeconds
-	}
-	return checkTimestamp(c.now().Unix(), h.timestamp, window, skew)
+	attributes = append(attributes, slog.String(logKeyCode, string(code)), slog.String(logKeyMessage, message))
+	safeWarn(func(text string) { c.logger.Warn(text, attributes...) }, "farthershore: request refused")
 }
 
 // deliveryOwnsFailure reports whether err belongs to the owned background
@@ -398,7 +493,7 @@ func (c *Client) finish(verified *Context, headersOpen bool) {
 				return nil
 			}
 			return func() {
-				safeWarn(func(message string) { c.logger.Warn(message) }, "stream usage was not recorded: "+code)
+				safeWarn(func(message string) { c.warnRequest(verified, message) }, "stream usage was not recorded: "+code)
 			}
 		}
 		return nil
@@ -444,11 +539,11 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 	if verified.SignedContext == nil || verified.SignedContext.SubscriptionID == "" {
 		return fail("this request carries no subscription, so usage reported after the response starts cannot be attributed; report before the response starts")
 	}
-	config, err := c.bootstrap.get()
+	snapshot, err := c.bootstrap.get(ctx)
 	if err != nil {
 		return fail("%w", err)
 	}
-	metering := config.Metering
+	metering := snapshot.config.Metering
 	if !metering.Enabled {
 		return fail("metering is not enabled")
 	}
@@ -476,7 +571,12 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 	if err != nil {
 		return fail("%w", err)
 	}
-	endpoint := metering.Endpoint
+	// The gateway signed where this request's usage goes. The configured
+	// address is only for a context that has none.
+	endpoint := verified.ReportURL
+	if endpoint == "" {
+		endpoint = metering.Endpoint
+	}
 	if !strings.HasPrefix(endpoint, wire.SchemeHTTP) && !strings.HasPrefix(endpoint, wire.SchemeHTTPS) {
 		endpoint = c.apiURL + endpoint
 	}

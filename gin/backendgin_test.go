@@ -1,8 +1,11 @@
 package backendgin_test
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -212,5 +215,155 @@ func TestPanickingHandlerStillClosesTheResponse(t *testing.T) {
 		if strings.HasPrefix(strings.ToLower(name), wire.HeaderMetering) {
 			t.Errorf("usage from the panicked request was written onto a later response (%s)", name)
 		}
+	}
+}
+
+func TestRefusedRequestsAreLoggedOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t)
+	var logs bytes.Buffer
+	router := gin.New()
+	router.Use(backendgin.Middleware(platform.Client(backend.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))))
+	router.GET("/v1/me", backendgin.Require(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	stale := httptest.NewRequest("GET", "/v1/me", nil)
+	platform.Sign(stale, backendtest.ForSecretKey("fsrt_test_other"))
+	router.ServeHTTP(httptest.NewRecorder(), stale)
+	if got := logs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "reason=key_not_authorized") {
+		t.Errorf("logged %q, want one warning with the reason", got)
+	}
+
+	logs.Reset()
+	noCaller := httptest.NewRequest("GET", "/v1/me", nil)
+	platform.Sign(noCaller)
+	router.ServeHTTP(httptest.NewRecorder(), noCaller)
+	if logs.Len() != 0 {
+		t.Errorf("a verified request without a caller was logged: %q", logs.String())
+	}
+}
+
+func TestRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(*gin.Context) {})
+	handler := func(*gin.Context) {}
+	router.POST("/v1/widgets", handler)
+	router.GET("/v1/widgets/:id", handler)
+	router.GET("/v1/files/*path", handler)
+	got := map[backend.Route]bool{}
+	for _, route := range backendgin.Routes(router) {
+		got[route] = true
+	}
+	want := map[backend.Route]bool{
+		{Method: "POST", Path: "/v1/widgets"}: true, {Method: "GET", Path: "/v1/widgets/:id"}: true, {Method: "GET", Path: "/v1/files/**"}: true,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("Routes = %v, want %v", got, want)
+	}
+}
+
+func TestABackendServedUnderABasePath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t)
+	router := gin.New()
+	router.Use(backendgin.Middleware(platform.Client(backend.WithBasePath("/api"))))
+	router.POST("/api/v1/widgets", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	request, _ := http.NewRequest("POST", "http://example.test/v1/widgets", http.NoBody)
+	platform.Sign(request)
+	webhook := platform.Webhook(backend.WebhookEventTypePaymentFailed, map[string]any{"invoiceId": "in_1"})
+	for _, arrived := range []*http.Request{request, webhook} {
+		arrived.URL.Path = "/api" + arrived.URL.Path
+		arrived.RequestURI = ""
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, arrived)
+		if recorder.Code != http.StatusOK {
+			t.Errorf("%s got %d %s", arrived.URL.Path, recorder.Code, recorder.Body)
+		}
+	}
+}
+
+// Mounting the middleware on the engine and again on a group, or wrapping the
+// engine with the net/http middleware as well, verifies the request once.
+func TestMountingTwiceVerifiesOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	router := gin.New()
+	router.Use(backendgin.Middleware(fs))
+	group := router.Group("/v1", backendgin.Middleware(fs))
+	group.GET("/me", backendgin.Require(), func(c *gin.Context) {
+		if backendgin.FromContext(c) != backend.FromContext(c.Request.Context()) {
+			t.Error("the gin context and the request context disagree")
+		}
+		c.Status(http.StatusNoContent)
+	})
+
+	for name, handler := range map[string]http.Handler{"engine and group": router, "net/http around the engine": fs.Middleware(router)} {
+		req := httptest.NewRequest("GET", "/v1/me", nil)
+		platform.Sign(req, backendtest.Member("org_1", "mem_1"))
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusNoContent {
+			t.Errorf("%s: got %d %s, want 204", name, recorder.Code, recorder.Body)
+		}
+	}
+
+	unsigned := httptest.NewRecorder()
+	fs.Middleware(router).ServeHTTP(unsigned, httptest.NewRequest("GET", "/v1/me", nil))
+	if unsigned.Code != http.StatusUnauthorized {
+		t.Errorf("an unsigned request got %d, want 401", unsigned.Code)
+	}
+}
+
+// Gin answers a trailing-slash redirect before any middleware runs. With the
+// redirects off, as the documentation recommends, the request is verified
+// first like any other.
+func TestUnsignedRequestsAreRefusedBeforeARedirect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t)
+	router := gin.New()
+	router.RedirectTrailingSlash = false
+	router.RedirectFixedPath = false
+	router.Use(backendgin.Middleware(platform.Client()))
+	router.GET("/v1/widgets", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest("GET", "/v1/widgets/", nil))
+	if recorder.Code != http.StatusUnauthorized {
+		t.Errorf("an unsigned request for a path Gin would redirect got %d, want 401", recorder.Code)
+	}
+}
+
+// A handler that panics gave the caller no result, so the usage it had
+// reported is not billed. Recovery is mounted first, so it answers after the
+// SDK has taken the usage back.
+func TestAPanicDropsTheUsageReportedBeforeIt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t)
+	fs := platform.Client()
+	router := gin.New()
+	router.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { c.AbortWithStatus(http.StatusInternalServerError) }))
+	router.Use(backendgin.Middleware(fs))
+	router.GET("/v1/panic", func(c *gin.Context) {
+		verified := backendgin.FromContext(c)
+		if _, err := verified.Report(c.Request.Context(), backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}}); err != nil {
+			t.Error(err)
+		}
+		if err := verified.MeterStream().Add(backend.Usage{Meter: "tokens", Values: map[string]int64{"n": 3}}); err != nil {
+			t.Error(err)
+		}
+		panic("boom")
+	})
+	req := httptest.NewRequest("GET", "/v1/panic", nil)
+	platform.Sign(req, backendtest.Member("org_1", "mem_1"))
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	if err := fs.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, onResponse := backendtest.HeaderUsage(recorder.Header())
+	if recorder.Code != http.StatusInternalServerError || onResponse || len(platform.Reports()) != 0 {
+		t.Errorf("status %d, usage on the response = %v, reports afterwards = %d; want 500 and none", recorder.Code, onResponse, len(platform.Reports()))
 	}
 }

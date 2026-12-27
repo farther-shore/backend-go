@@ -8,13 +8,6 @@ import (
 // MaxWebhookBodyBytes is the largest webhook body accepted (1 MiB).
 const MaxWebhookBodyBytes = 1 << 20
 
-const (
-	webhookTolerance       = 300
-	webhookSecretsDeadline = 5 * time.Second
-	webhookSecretsMaxCache = 300 * time.Second
-	webhookForcedRefresh   = 10 * time.Second
-)
-
 // WebhookEvent is one verified event from Farther Shore.
 type WebhookEvent struct {
 	// ID is unique per event and the same across redeliveries of it.

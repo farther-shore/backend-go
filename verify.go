@@ -2,8 +2,9 @@ package backend
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,6 +33,17 @@ type Request struct {
 	// Response lets usage reported before the response starts ride the
 	// response headers. Without it, usage is delivered with a separate call.
 	Response ResponseHeaders
+
+	// checked is what [Client.CheckSignature] proved, so [Client.VerifyRequest]
+	// does not verify the same signature twice.
+	checked *checkedSignature
+}
+
+// checkedSignature is the request a signature was proven for. A request that
+// differs from it in any signed part is verified from scratch.
+type checkedSignature struct {
+	method, path, rawQuery string
+	headers                signedHeaders
 }
 
 // ResponseHeaders is the part of a framework's response that usage reporting
@@ -42,6 +54,15 @@ type ResponseHeaders interface {
 	// Set sets the given response headers, replacing earlier values, and
 	// reports whether it did. It must set all of them or none.
 	Set(headers map[string]string) bool
+}
+
+// ResponseHeaderRemover is implemented by a [ResponseHeaders] that can also
+// take headers back while they are still open. [Context.Abandon] uses it to
+// drop the usage it had attached when the handler failed. A response without
+// it keeps the headers it was given.
+type ResponseHeaderRemover interface {
+	// Unset removes the named response headers and reports whether it did.
+	Unset(names ...string) bool
 }
 
 // BodyHashExempt reports whether requests with this content type are verified
@@ -55,170 +76,167 @@ func BodyHashExempt(contentType string) bool { return wire.BodyHashExempt(conten
 const MaxBodyBytes = wire.MaxBodyBytes
 
 type verifier struct {
-	environments  []EnvironmentLabel
-	accepts       environmentAccepts
-	serving       []EnvironmentSelector
-	businessID    string
-	backendIDs    map[string]bool
+	identity     deploymentIdentity
+	environments []EnvironmentLabel
+	accepts      environmentAccepts
+	serving      EnvironmentSelector
+	// resolved is whether the platform looked serving's name up.
+	resolved      bool
 	routeIDs      map[string]bool
 	policyVersion string
-	clockSkew     int64
-	replayWindow  int64
 
-	keys    func(kid string) (ed25519.PublicKey, error)
+	// keyID is the id of this client's own secret key.
+	keyID   string
+	roots   []wire.Root
 	nonces  NonceStore
 	limiter *refreshLimiter
 	// refresh reloads the configuration. It runs only after the signature has
 	// verified, so an unsigned request can never cause a platform call.
-	refresh func() (*bootstrapResponse, error)
+	refresh func(context.Context) (*bootstrapSnapshot, error)
+	// briefly is refresh for a request the cached configuration can serve too.
+	briefly func(context.Context) (*bootstrapSnapshot, error)
 	age     func() (float64, bool)
 	now     func() time.Time
 	warn    func(string)
 }
 
-// signedHeaders are the request headers the gateway's signature covers.
+// signedHeaders are the request headers the gateway's signature covers, with
+// the signature and its certificate.
 type signedHeaders struct {
-	signature, keyID, requestID string
-	timestamp                   int64
-	businessID, backendID       string
-	environment, routeID        string
-	policyVersion, bodyHash     string
-	context                     string
+	signature, certificate string
+	request                wire.SignedRequest
+	context                string
 }
 
 // readSignedHeaders collects the signed headers, refusing a request that
-// lacks any of them. The environment and policy version may be empty but
-// must be present.
+// lacks any of them or has one no signature could cover. The environment and
+// policy version may be empty but must be present.
 func readSignedHeaders(header func(string) (string, bool)) (signedHeaders, error) {
+	if header == nil {
+		header = func(string) (string, bool) { return "", false }
+	}
 	get := func(name string) string {
 		value, _ := header(name)
 		return value
 	}
 	h := signedHeaders{
-		signature: get(wire.HeaderSignature), keyID: get(wire.HeaderKeyID),
-		requestID: get(wire.HeaderRequestID), businessID: get(wire.HeaderBusinessID),
-		backendID: get(wire.HeaderBackendID), routeID: get(wire.HeaderRouteID),
-		bodyHash: get(wire.HeaderBodyHash), context: get(wire.HeaderContext),
+		signature: get(wire.HeaderSignature), certificate: get(wire.HeaderCertificate), context: get(wire.HeaderContext),
+		request: wire.SignedRequest{
+			RequestID: get(wire.HeaderRequestID), BusinessID: get(wire.HeaderBusinessID),
+			BackendID: get(wire.HeaderBackendID), RouteID: get(wire.HeaderRouteID),
+			BodyHash: get(wire.HeaderBodyHash), ReportURL: get(wire.HeaderReportURL),
+		},
 	}
 	if h.signature == "" {
 		return h, newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
 	}
+	signed := &h.request
 	var hasEnvironment, hasPolicyVersion bool
-	h.environment, hasEnvironment = header(wire.HeaderEnvironmentID)
-	h.policyVersion, hasPolicyVersion = header(wire.HeaderPolicyVersion)
-	timestamp := get(wire.HeaderTimestamp)
-	if h.keyID == "" || h.requestID == "" || timestamp == "" || h.businessID == "" ||
-		h.backendID == "" || !hasEnvironment || !hasPolicyVersion || h.bodyHash == "" {
+	signed.EnvironmentID, hasEnvironment = header(wire.HeaderEnvironmentID)
+	signed.PolicyVersion, hasPolicyVersion = header(wire.HeaderPolicyVersion)
+	keyIDs, timestamp, epoch := get(wire.HeaderKeyIDs), get(wire.HeaderTimestamp), get(wire.HeaderEnvironmentEpoch)
+	incomplete := slices.Contains([]string{
+		h.certificate, keyIDs, epoch, timestamp, signed.ReportURL,
+		signed.RequestID, signed.BusinessID, signed.BackendID, signed.BodyHash,
+	}, "")
+	if incomplete || !hasEnvironment || !hasPolicyVersion {
 		return h, newError(ErrorCodeMalformedSignature, "request is missing one or more required %s* headers", wire.HeaderPrefix)
 	}
-	var err error
-	if h.timestamp, err = strconv.ParseInt(timestamp, 10, 64); err != nil {
-		return h, newError(ErrorCodeMalformedSignature, "%s is not an integer", wire.HeaderTimestamp)
+	var okTimestamp, okEpoch, okKeyIDs bool
+	signed.Timestamp, okTimestamp = wire.ParseInteger(timestamp)
+	signed.EnvironmentEpoch, okEpoch = wire.ParseInteger(epoch)
+	signed.KeyIDs, okKeyIDs = wire.ParseKeyIDs(keyIDs)
+	if !okTimestamp || !okEpoch || !okKeyIDs {
+		return h, newError(ErrorCodeMalformedSignature, "%s, %s or %s is malformed",
+			wire.HeaderTimestamp, wire.HeaderEnvironmentEpoch, wire.HeaderKeyIDs)
 	}
 	return h, nil
 }
 
-func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
-	if req.Header == nil {
-		return nil, newError(ErrorCodeMissingSignature, "request is missing the %s header", wire.HeaderSignature)
+// checkSignature proves the gateway signed exactly this request, for this
+// client's key. It uses nothing but the request and what the client already
+// holds.
+func (v *verifier) checkSignature(req Request, bodyHash string, h signedHeaders) (signedHeaders, error) {
+	if h.request.BusinessID != v.identity.businessID {
+		return h, newError(ErrorCodeRouteMismatch, "signed business-id does not match this backend's business")
 	}
-	h, err := readSignedHeaders(req.Header)
-	if err != nil {
-		return nil, err
+	h.request.Method, h.request.Path, h.request.Query = req.Method, req.Path, req.RawQuery
+	h.request.ContextHash = wire.HashBody([]byte(h.context))
+	if checked := req.checked; checked != nil && checked.covers(req, h) {
+		// The signature over these headers is already proven. It covers the
+		// signed body hash, so what is left is that the body matches it, and
+		// that the request did not go stale while its body arrived.
+		if refusal := wire.StillCurrent(h.certificate, h.request.Timestamp, v.now()); refusal != wire.Accepted {
+			return h, refuseSignature(refusal, req.RawQuery)
+		}
+		if bodyHash != h.request.BodyHash {
+			return h, refuseSignature(wire.BodyHashMismatch, req.RawQuery)
+		}
+		return h, nil
 	}
-	signature, kid, requestID, timestamp := h.signature, h.keyID, h.requestID, h.timestamp
-	businessID, backendID, environment := h.businessID, h.backendID, h.environment
-	routeID, policyVersion, signedBodyHash := h.routeID, h.policyVersion, h.bodyHash
-	if err := v.checkTimestamp(timestamp); err != nil {
-		return nil, err
+	refusal := wire.VerifyRequest(h.request, wire.Proof{
+		Signature: h.signature, Certificate: h.certificate, BodyHash: bodyHash,
+		KeyID: v.keyID, Roots: v.roots, Now: v.now(),
+	})
+	if refusal != wire.Accepted {
+		return h, refuseSignature(refusal, req.RawQuery)
 	}
+	return h, nil
+}
 
+// covers reports whether the proven signature is for exactly this request.
+func (c *checkedSignature) covers(req Request, h signedHeaders) bool {
+	return c.method == req.Method && c.path == req.Path && c.rawQuery == req.RawQuery &&
+		c.headers.signature == h.signature && c.headers.certificate == h.certificate &&
+		c.headers.context == h.context && reflect.DeepEqual(c.headers.request, h.request)
+}
+
+func (v *verifier) verify(ctx context.Context, req Request, h signedHeaders) (*Context, error) {
 	bodyHash, err := bodyHashOf(req)
 	if err != nil {
 		return nil, err
 	}
-	if signedBodyHash != bodyHash {
-		return nil, newError(ErrorCodeBodyHashMismatch, "recomputed body hash does not match the signed %s", wire.HeaderBodyHash)
-	}
-	if v.businessID != "" && businessID != v.businessID {
-		return nil, newError(ErrorCodeRouteMismatch, "signed business-id does not match this backend's business")
-	}
-
-	contextHeader := h.context
-	canonical := wire.CanonicalString(wire.SigningInput{
-		Method:        req.Method,
-		Path:          req.Path,
-		Query:         req.RawQuery,
-		BodyHash:      bodyHash,
-		RequestID:     requestID,
-		Timestamp:     timestamp,
-		BusinessID:    businessID,
-		BackendID:     backendID,
-		RouteID:       routeID,
-		PolicyVersion: policyVersion,
-		ContextHash:   wire.HashBody([]byte(contextHeader)),
-		EnvironmentID: environment,
-	})
-	key, err := v.keys(kid)
+	h, err = v.checkSignature(req, bodyHash, h)
 	if err != nil {
 		return nil, err
 	}
-	ok, err := wire.VerifyKey(canonical, signature, key)
-	if err != nil {
-		return nil, newError(ErrorCodeMalformedSignature, "%s could not be decoded or verified", wire.HeaderSignature)
-	}
-	if !ok {
-		return nil, newError(ErrorCodeBadSignature, "Ed25519 signature verification failed")
-	}
+	request := h.request
 
 	var environmentID *string
-	if environment != "" {
-		environmentID = &environment
+	if request.EnvironmentID != "" {
+		environmentID = &request.EnvironmentID
 	}
-	signed, err := signedContextOf(contextHeader, businessID)
+	signed, err := signedContextOf(h.context, request.BusinessID)
 	if err != nil {
 		return nil, err
 	}
 	if signed != nil && !signed.environmentMatches(environmentID) {
 		return nil, newError(ErrorCodeEnvironmentMismatch, "the signed context disagrees with the signed environment header")
 	}
-	if err := v.accepts.check(environmentID); err != nil {
+	if err := v.identity.check(request.BackendID, environmentID, request.EnvironmentEpoch); err != nil {
 		return nil, err
+	}
+	if refused := v.accepts.check(environmentID); refused != nil {
+		return nil, refused
 	}
 
-	// The backend, environment and route checks share one configuration
-	// refresh.
-	var refreshed *bootstrapResponse
-	var refreshErr error
-	refreshDone := false
-	refresh := func() (*bootstrapResponse, error) {
-		if !refreshDone {
-			refreshed, refreshErr = v.refresh()
-			refreshDone = true
-		}
-		return refreshed, refreshErr
-	}
-	// Once this request has refreshed, a later gate reads that result without
-	// asking the limiter again: the fetch already happened.
-	acquire := func(key string) bool { return refreshDone || v.limiter.tryAcquire(key) }
-	if err := v.checkBackend(backendID, acquire, refresh); err != nil {
-		return nil, err
-	}
-	label, err := v.resolveEnvironment(environmentID, acquire, refresh)
+	// The environment and route checks share one configuration refresh.
+	shared := &sharedRefresh{limiter: v.limiter}
+	label, err := v.resolveEnvironment(ctx, environmentID, shared)
 	if err != nil {
 		return nil, err
 	}
-	// The key serves this environment; the client may be set up for fewer.
-	if !servesEnvironment(v.serving, label) {
+	// The key serves this environment; the client may be set up for another.
+	if !v.serving.serves(label, v.environments, v.resolved) {
 		return nil, newError(ErrorCodeEnvironmentMismatch, "the request is for an environment this client is not set up to serve")
 	}
-	if err := v.checkRoute(routeID, policyVersion, acquire, refresh); err != nil {
+	if err := v.checkRoute(ctx, request.RouteID, request.PolicyVersion, shared); err != nil {
 		return nil, err
 	}
 
 	// The request id is consumed only now, so a request refused above can be
 	// retried unchanged, and unsigned traffic cannot fill the store.
-	seen, err := v.nonces.CheckAndRemember(ctx, requestID)
+	seen, err := v.nonces.CheckAndRemember(ctx, request.RequestID)
 	if err != nil {
 		return nil, newError(ErrorCodeReplayedNonce,
 			"replay store is unavailable, refusing the request rather than skipping one-time-use enforcement: %w", err)
@@ -228,14 +246,16 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	}
 
 	verified := &Context{
-		Environment:   Environment{EnvironmentLabel: label, IsProduction: environmentID == nil},
-		RequestID:     requestID,
-		BusinessID:    businessID,
-		BackendID:     backendID,
-		RouteID:       routeID,
-		PolicyVersion: policyVersion,
-		SignedAt:      time.Unix(timestamp, 0).UTC(),
-		BodyHash:      bodyHash,
+		Environment:      Environment{EnvironmentLabel: label, IsProduction: environmentID == nil},
+		RequestID:        request.RequestID,
+		BusinessID:       request.BusinessID,
+		BackendID:        request.BackendID,
+		RouteID:          request.RouteID,
+		PolicyVersion:    request.PolicyVersion,
+		SignedAt:         time.Unix(request.Timestamp, 0).UTC(),
+		BodyHash:         request.BodyHash,
+		ReportURL:        request.ReportURL,
+		EnvironmentEpoch: request.EnvironmentEpoch,
 	}
 	if signed != nil {
 		principal, ok := PrincipalFromContext(signed)
@@ -251,21 +271,31 @@ func (v *verifier) verify(ctx context.Context, req Request) (*Context, error) {
 	return verified, nil
 }
 
-func (v *verifier) checkTimestamp(timestamp int64) error {
-	return checkTimestamp(v.now().Unix(), timestamp, v.replayWindow, v.clockSkew)
+// sharedRefresh is the one configuration refresh a request may cause. Once it
+// has happened, a later check reads its result without asking the limiter
+// again.
+type sharedRefresh struct {
+	limiter *refreshLimiter
+
+	done     bool
+	snapshot *bootstrapSnapshot
+	err      error
 }
 
-// checkTimestamp compares without subtracting the two times, so a timestamp
-// at the edge of the integer range cannot wrap around into the window.
-func checkTimestamp(now, timestamp, window, skew int64) error {
-	switch {
-	case timestamp >= now-window && timestamp <= now+window:
-		return nil
-	case timestamp >= now-window-skew && timestamp <= now+window+skew:
-		return newError(ErrorCodeClockSkew, "%s is outside the replay window but within clock-skew tolerance", wire.HeaderTimestamp)
-	default:
-		return newError(ErrorCodeExpiredSignature, "%s is outside the replay window", wire.HeaderTimestamp)
+// get returns the refreshed configuration. ok is false when the limiter does
+// not allow a refresh for key now. An outage is not an error while the cached
+// configuration is usable, so an error means that nothing may be served.
+func (r *sharedRefresh) get(
+	ctx context.Context, key string, load func(context.Context) (*bootstrapSnapshot, error),
+) (snapshot *bootstrapSnapshot, ok bool, err error) {
+	if !r.done {
+		if !r.limiter.tryAcquire(key) {
+			return nil, false, nil
+		}
+		r.snapshot, r.err = load(ctx)
+		r.done = true
 	}
+	return r.snapshot, true, r.err
 }
 
 func bodyHashOf(req Request) (string, error) {
@@ -295,7 +325,7 @@ func signedContextOf(header, businessID string) (*SignedContext, error) {
 	return signed, nil
 }
 
-func (a environmentAccepts) check(environmentID *string) error {
+func (a environmentAccepts) check(environmentID *string) *Error {
 	if a.Production && a.AllNonProduction {
 		return nil
 	}
@@ -325,17 +355,23 @@ func findEnvironment(labels []EnvironmentLabel, id *string) (EnvironmentLabel, b
 	return EnvironmentLabel{}, false
 }
 
-func (v *verifier) resolveEnvironment(id *string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) (EnvironmentLabel, error) {
+func (v *verifier) resolveEnvironment(ctx context.Context, id *string, refresh *sharedRefresh) (EnvironmentLabel, error) {
 	if label, ok := findEnvironment(v.environments, id); ok {
 		return label, nil
 	}
-	key := "environment:" + string(EnvironmentKindProduction)
-	if id != nil {
-		key = "environment:" + *id
-	}
-	if acquire(key) {
-		if fresh, err := refresh(); err == nil && fresh != nil {
-			if label, ok := findEnvironment(fresh.Environments, id); ok {
+	// A client that serves one environment has nothing new to learn.
+	if !v.identity.oneEnvironment {
+		key := environmentRefresh + string(EnvironmentKindProduction)
+		if id != nil {
+			key = environmentRefresh + *id
+		}
+		fresh, ok, err := refresh.get(ctx, key, v.refresh)
+		if err != nil {
+			return EnvironmentLabel{}, err
+		}
+		if ok {
+			if label, ok := findEnvironment(fresh.config.Environments, id); ok {
+				v.environments = fresh.config.Environments
 				return label, nil
 			}
 		}
@@ -343,32 +379,19 @@ func (v *verifier) resolveEnvironment(id *string, acquire func(string) bool, ref
 	return EnvironmentLabel{}, newError(ErrorCodeEnvironmentUnknown, "the signed environment is unknown after bootstrap refresh")
 }
 
-// checkBackend refuses a backend id this key does not serve. A key's backend
-// ids can grow while this process runs (a new preview deployment bound to the
-// same origin), and the gateway signs requests for the new id at once, so an
-// unknown id triggers one rate-limited refresh before the request is refused.
-// It runs only after the signature has verified.
-func (v *verifier) checkBackend(backendID string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) error {
-	if len(v.backendIDs) == 0 || v.backendIDs[backendID] {
-		return nil
-	}
-	if acquire("backend:" + backendID) {
-		fresh, err := refresh()
-		switch {
-		case err != nil:
-			safeWarn(v.warn, fmt.Sprintf("bootstrap refresh failed while resolving backend %q: %v", backendID, err))
-		case fresh != nil && fresh.backendSet[backendID]:
-			return nil
-		}
-	}
-	return newError(ErrorCodeRouteMismatch, "signed backend-id is not one this deployment serves")
-}
+// Prefixes of the refresh limiter's keys: what an unknown id was for.
+const (
+	environmentRefresh = "environment:"
+	routeRefresh       = "route:"
+	policyRefresh      = "policy:"
+)
 
 // checkRoute refuses a route this backend does not serve. A newly released
 // route reaches the gateway before this process next refreshes its
 // configuration, so an unknown route (or a changed policy version) triggers
-// one rate-limited refresh before the request is refused.
-func (v *verifier) checkRoute(routeID, policyVersion string, acquire func(string) bool, refresh func() (*bootstrapResponse, error)) error {
+// one rate-limited refresh before the request is refused. A known route waits
+// for it only briefly, since it can be served either way.
+func (v *verifier) checkRoute(ctx context.Context, routeID, policyVersion string, refresh *sharedRefresh) error {
 	if routeID == "" {
 		return nil
 	}
@@ -377,18 +400,16 @@ func (v *verifier) checkRoute(routeID, policyVersion string, acquire func(string
 	if known[routeID] && !stale {
 		return nil
 	}
-	key := "route:" + routeID
+	key, load := routeRefresh+routeID, v.refresh
 	if known[routeID] {
-		key = "policy:" + policyVersion
+		key, load = policyRefresh+policyVersion, v.briefly
 	}
-	if acquire(key) {
-		fresh, err := refresh()
-		switch {
-		case err != nil:
-			safeWarn(v.warn, fmt.Sprintf("route-set refresh failed while resolving route %q: %v", routeID, err))
-		case fresh != nil:
-			known = fresh.routeSet
-		}
+	fresh, ok, err := refresh.get(ctx, key, load)
+	if err != nil {
+		return err
+	}
+	if ok {
+		known = fresh.config.routeSet
 	}
 	if known[routeID] {
 		return nil

@@ -26,6 +26,13 @@ type Context struct {
 	// SignedAt is when the gateway signed the request.
 	SignedAt time.Time
 	BodyHash string
+	// ReportURL is where usage for this request is reported once its response
+	// has started. The gateway signed it. Keep it with work that continues
+	// after the request, for [BackgroundUsage].
+	ReportURL string
+	// EnvironmentEpoch is the version of the environment the request was made
+	// in. An environment deleted and created again has a different one.
+	EnvironmentEpoch int64
 
 	// Principal is the verified caller, or nil when the request carried none.
 	// [RequirePrincipal] refuses such a request.
@@ -56,8 +63,10 @@ type Context struct {
 // While the response has not started, usage is attached to it as signed
 // headers and no network call is made. After that, such as when streaming or
 // from a goroutine that outlives the handler, it is delivered with one call
-// to the platform. That delivery stops at ctx's deadline, but not when ctx is
-// merely cancelled: a caller that disconnects is still billed.
+// to [Context.ReportURL], and Report waits for the answer. When ctx ends first
+// Report stops waiting and returns a [*ReportError] that wraps ctx's error, but
+// the delivery itself continues: a caller that disconnects is still billed.
+// [Client.Shutdown] waits for it.
 //
 // Call it from the handler's own goroutine while the response has not
 // started; the response headers are not safe to change from two goroutines.
@@ -116,6 +125,31 @@ func (c *Context) Finish() {
 	c.reporter.closeResponse()
 }
 
+// Abandon ends a request whose handler failed before it answered: a panic, or
+// an error that is answered as a 500. The caller got no result, so the usage
+// attached to the response is taken back and an open stream meter is
+// discarded; neither is delivered afterwards. The middleware and the
+// framework adapters call it; call it yourself only when integrating a
+// framework that has no adapter.
+//
+// Once the response has started it is [Context.Finish]: the caller received
+// that output, so nothing is dropped. Usage reported after Abandon, by work
+// that carries on, is delivered to the platform directly.
+func (c *Context) Abandon() {
+	if c == nil || c.client == nil || c.reporter == nil {
+		return
+	}
+	if !c.reporter.responseOpen() {
+		c.Finish()
+		return
+	}
+	if meter := c.currentMeter(); meter != nil {
+		meter.discard()
+	}
+	c.reporter.discardStamped()
+	c.reporter.closeResponse()
+}
+
 // ResponseStarted tells the context that response headers can no longer be
 // changed, without ending the stream meter. An adapter calls it when its
 // framework sends the response head while the handler's stream is still
@@ -137,6 +171,10 @@ func NewContext(parent context.Context, verified *Context) context.Context {
 // FromContext returns the verified request the middleware attached, or nil
 // when there is none. Pass the result to [RequirePrincipal] to refuse a
 // request with no caller.
+//
+// Pass the request's own context. A framework's context object (a
+// *gin.Context, a fiber.Ctx) also compiles here but returns nil: use the
+// adapter's FromContext for those.
 func FromContext(ctx context.Context) *Context {
 	verified, _ := ctx.Value(contextKey{}).(*Context)
 	return verified
@@ -213,7 +251,8 @@ func (m *StreamMeter) Add(usage Usage) error {
 }
 
 // End reports everything added so far, once. Later calls, and calls made
-// while the first is still delivering, return the first call's result.
+// while the first is still delivering, return the first call's result. A later
+// call waits no longer than its own ctx.
 // Returning from the handler without calling End is fine: the middleware
 // ends the meter.
 func (m *StreamMeter) End(ctx context.Context) (ReportResult, error) {
@@ -221,8 +260,12 @@ func (m *StreamMeter) End(ctx context.Context) (ReportResult, error) {
 	if m.done {
 		finished := m.finished
 		m.mu.Unlock()
-		<-finished
-		return m.result, m.err
+		select {
+		case <-finished:
+			return m.result, m.err
+		case <-ctx.Done():
+			return ReportResult{}, stoppedWaiting(ctx)
+		}
 	}
 	m.done = true
 	m.finished = make(chan struct{})
@@ -245,6 +288,20 @@ func (m *StreamMeter) End(ctx context.Context) (ReportResult, error) {
 		m.result, m.err = m.report(ctx, usage)
 	}
 	return m.result, m.err
+}
+
+// discard ends the meter without reporting what was added. The request
+// failed before it answered, so the caller received none of that output.
+func (m *StreamMeter) discard() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.done {
+		return
+	}
+	m.done = true
+	m.finished = make(chan struct{})
+	m.result = ReportResult{Transport: TransportPostStream}
+	close(m.finished)
 }
 
 // Abort ends the meter when the stream stops early. Usage already added is

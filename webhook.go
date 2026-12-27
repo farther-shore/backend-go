@@ -41,7 +41,21 @@ type webhookConfig struct {
 	handlers map[WebhookEventType]WebhookHandler
 	unknown  WebhookHandler
 	store    WebhookStore
-	secrets  []string
+
+	onRejected  func(ctx context.Context, rejection WebhookRejection)
+	onDuplicate func(ctx context.Context, id string, eventType WebhookEventType)
+}
+
+// WebhookRejection says why a delivery was refused. Exactly one of
+// Verification and Code is set, and it is the "error" of the answer.
+type WebhookRejection struct {
+	// Verification says why the signature was not accepted.
+	Verification WebhookVerificationReason
+	// Code says why a delivery was refused for anything else: it is too
+	// large, malformed, or for another business or environment.
+	Code ErrorCode
+	// Detail says more, for your own logs. It is not in the answer.
+	Detail string
 }
 
 // WithWebhookHandler handles events of one type, such as
@@ -68,19 +82,30 @@ func WithWebhookStore(store WebhookStore) Option {
 	return func(c *Client) { c.webhooks.store = store }
 }
 
-// WithWebhookSecrets verifies webhooks with these signing secrets instead of
-// the ones the client loads with its secret key. Most backends do not need
-// it.
-func WithWebhookSecrets(secrets ...string) Option {
-	return func(c *Client) { c.webhooks.secrets = secrets }
+// WithRejectedWebhookHandler is told of every delivery the client refuses, to
+// log or count it. It cannot change the answer, and a panic in it is
+// swallowed. It runs before the answer is sent, so keep it quick.
+func WithRejectedWebhookHandler(observe func(ctx context.Context, rejection WebhookRejection)) Option {
+	return func(c *Client) { c.webhooks.onRejected = observe }
+}
+
+// WithDuplicateWebhookHandler is told of every delivery that is acknowledged
+// without running its handler, because the [WebhookStore] says the event was
+// already handled. Without a store it is never called. Like
+// [WithRejectedWebhookHandler], it cannot change the answer.
+func WithDuplicateWebhookHandler(observe func(ctx context.Context, id string, eventType WebhookEventType)) Option {
+	return func(c *Client) { c.webhooks.onDuplicate = observe }
 }
 
 // WebhookRequest is a request for [WebhookPath], in a framework-neutral
 // form.
 type WebhookRequest struct {
 	Method string
+	// Header returns the value of a request header and whether the header was
+	// sent at all, without regard to case.
 	Header func(name string) (value string, present bool)
-	Body   []byte
+	// Body is the raw request body, exactly as it was sent.
+	Body []byte
 }
 
 // WebhookResponse is the answer to a [WebhookRequest].
@@ -90,13 +115,25 @@ type WebhookResponse struct {
 	Body   map[string]any
 }
 
-// webhookRefusal answers a delivery whose signature was not accepted.
-func webhookRefusal(failure WebhookVerificationReason) WebhookResponse {
+// observe runs an observer the builder passed. It never changes the outcome.
+func observe(run func()) {
+	defer func() { _ = recover() }()
+	run()
+}
+
+// rejectWebhook tells the observer about a refused delivery and answers it.
+func (c *Client) rejectWebhook(ctx context.Context, rejection WebhookRejection) WebhookResponse {
+	if c.webhooks.onRejected != nil {
+		observe(func() { c.webhooks.onRejected(ctx, rejection) })
+	}
+	if rejection.Verification == "" {
+		return webhookError(rejection.Code)
+	}
 	status := http.StatusUnauthorized
-	if failure == WebhookVerificationReasonMissingHeaders {
+	if rejection.Verification == WebhookVerificationReasonMissingHeaders {
 		status = http.StatusBadRequest
 	}
-	return WebhookResponse{Status: status, Body: map[string]any{wire.FieldError: string(failure)}}
+	return WebhookResponse{Status: status, Body: map[string]any{wire.FieldError: string(rejection.Verification)}}
 }
 
 // webhookError answers a delivery with an error code and its status.
@@ -106,9 +143,10 @@ func webhookError(code ErrorCode) WebhookResponse {
 }
 
 // HandleWebhook answers a request for [WebhookPath]: it verifies the
-// delivery, checks it is for this business and an environment the secret key
+// delivery, checks it is for this business and an environment this client
 // serves, and runs the event's handler. The middleware and the framework
-// adapters call it; an application never needs to.
+// adapters call it; an application never needs to. An adapter of your own
+// calls it when [Client.PublicPath] of the path it received is [WebhookPath].
 func (c *Client) HandleWebhook(ctx context.Context, request WebhookRequest) WebhookResponse {
 	if request.Method != http.MethodPost {
 		response := webhookError(ErrorCodeMethodNotAllowed)
@@ -116,121 +154,59 @@ func (c *Client) HandleWebhook(ctx context.Context, request WebhookRequest) Webh
 		return response
 	}
 	if len(request.Body) > MaxWebhookBodyBytes {
-		return webhookError(ErrorCodePayloadTooLarge)
+		return c.rejectWebhook(ctx, webhookTooLarge)
 	}
-	response, err := c.receiveWebhook(ctx, request)
-	if err == nil {
-		return response
+	// The signature needs nothing from the platform, so a forged delivery
+	// never causes a call to it.
+	verified, unverified := verifyWebhookSignature(request, c.keyID, c.roots, c.now())
+	if unverified != nil {
+		return c.rejectWebhook(ctx, WebhookRejection{Verification: unverified.Reason, Detail: unverified.Detail})
 	}
-	var refused *Error
-	if errors.As(err, &refused) {
-		response = webhookError(refused.Code)
-		if refused.Code == ErrorCodeWebhookSecretMissing {
-			response.Body[wire.FieldMessage] = refused.Message
-		}
-		return response
-	}
-	return webhookError(ErrorCodeWebhookSecretsUnavailable)
-}
-
-type webhookSecret struct {
-	Secret         string
-	Scope          string
-	EnvironmentIDs []*string
-}
-
-func (c *Client) receiveWebhook(ctx context.Context, request WebhookRequest) (WebhookResponse, error) {
-	header := func(name string) string {
-		if request.Header == nil {
-			return ""
-		}
-		value, _ := request.Header(name)
-		return value
-	}
-	// A delivery that can be refused without a secret (missing headers, a
-	// malformed or stale timestamp) is refused before the signing secrets are
-	// loaded, so it can never cause a call to the platform.
-	now := c.now()
-	if _, failure, _ := verifyWebhookSignature(header, request.Body, nil, now); failure != WebhookVerificationReasonNoMatchingSignature {
-		return webhookRefusal(failure), nil
-	}
-	explicit := len(c.webhooks.secrets) > 0
-	var secrets []webhookSecret
-	if explicit {
-		for _, secret := range c.webhooks.secrets {
-			secrets = append(secrets, webhookSecret{Secret: secret})
-		}
-	} else {
-		var err error
-		if secrets, err = c.webhookSecrets(false); err != nil {
-			return WebhookResponse{}, err
-		}
-	}
-
-	delivery, failure, verified := verifyWebhookSignature(header, request.Body, secrets, now)
-	// A signature that matches no known secret may have been made with one
-	// rotated in since the secrets were loaded.
-	if failure == WebhookVerificationReasonNoMatchingSignature && !explicit {
-		refreshed, err := c.webhookSecrets(true)
-		if err != nil {
-			return WebhookResponse{}, err
-		}
-		secrets = refreshed
-		delivery, failure, verified = verifyWebhookSignature(header, request.Body, secrets, now)
-	}
-	if !verified {
-		return webhookRefusal(failure), nil
-	}
-
-	matching := func() []webhookSecret {
-		if explicit {
-			return nil
-		}
-		var matched []webhookSecret
-		for _, secret := range secrets {
-			if _, _, ok := verifyWebhookSignature(header, request.Body, []webhookSecret{secret}, now); ok {
-				matched = append(matched, secret)
-			}
-		}
-		return matched
-	}
-	rejected, err := c.checkWebhookEnvelope(request.Body, matching(), explicit)
+	refused, err := c.checkWebhookEnvelope(ctx, request.Body)
 	if err != nil {
-		return WebhookResponse{}, err
+		return c.webhookUnchecked(verified.ID, err)
 	}
-	if rejected != nil && rejected.Status == http.StatusUnauthorized && !explicit {
-		refreshed, err := c.webhookSecrets(true)
-		if err != nil {
-			return WebhookResponse{}, err
-		}
-		secrets = refreshed
-		if rejected, err = c.checkWebhookEnvelope(request.Body, matching(), explicit); err != nil {
-			return WebhookResponse{}, err
-		}
+	if refused != nil {
+		return c.rejectWebhook(ctx, WebhookRejection{Code: refused.Code, Detail: refused.Message})
 	}
-	if rejected != nil {
-		return *rejected, nil
-	}
-	return c.dispatchWebhook(ctx, request.Body, delivery), nil
+	return c.dispatchWebhook(ctx, request.Body, verified)
 }
 
-func (c *Client) dispatchWebhook(ctx context.Context, body []byte, delivery webhookDelivery) WebhookResponse {
-	var probe any
-	if json.Unmarshal(body, &probe) != nil {
-		return webhookError(ErrorCodeInvalidJSON)
+var webhookTooLarge = WebhookRejection{
+	Code: ErrorCodePayloadTooLarge, Detail: fmt.Sprintf("the body exceeds %d bytes", MaxWebhookBodyBytes),
+}
+
+// webhookUnchecked answers a delivery that could not be checked because the
+// client's configuration did not load. Farther Shore delivers it again.
+func (c *Client) webhookUnchecked(id string, err error) WebhookResponse {
+	safeWarn(func(message string) {
+		c.logger.Warn(message, slog.String(logKeyWebhookID, id), slog.Any(logKeyError, err))
+	}, "farthershore: webhook not handled, the client's configuration is unavailable")
+	var failed *Error
+	if errors.As(err, &failed) && failed.Status != 0 {
+		return webhookError(failed.Code)
+	}
+	return webhookError(ErrorCodeInternalError)
+}
+
+func (c *Client) dispatchWebhook(ctx context.Context, body []byte, verified *VerifiedWebhook) WebhookResponse {
+	invalid := func(detail string) WebhookResponse {
+		return c.rejectWebhook(ctx, WebhookRejection{Code: ErrorCodeInvalidEnvelope, Detail: detail})
 	}
 	var envelope webhookEnvelope
-	if _, isObject := probe.(map[string]any); !isObject || json.Unmarshal(body, &envelope) != nil ||
-		envelope.ID == nil || envelope.Type == nil || *envelope.ID != delivery.id {
-		return webhookError(ErrorCodeInvalidEnvelope)
+	if json.Unmarshal(body, &envelope) != nil || envelope.ID == nil || envelope.Type == nil {
+		return invalid("the body must be an object with a string id and type")
+	}
+	if *envelope.ID != verified.ID {
+		return invalid("the event's id does not match the signed delivery's")
 	}
 	id, eventType := *envelope.ID, WebhookEventType(*envelope.Type)
 	fields, known := webhookDataFields[eventType]
-	event := &WebhookEvent{ID: id, Type: eventType, Data: envelope.Data, SignedAt: delivery.signedAt}
+	event := &WebhookEvent{ID: id, Type: eventType, Data: envelope.Data, SignedAt: verified.SignedAt}
 	if known {
 		var ok bool
-		if event, ok = knownWebhookEvent(envelope, fields, delivery); !ok {
-			return webhookError(ErrorCodeInvalidEnvelope)
+		if event, ok = knownWebhookEvent(envelope, fields, verified.SignedAt); !ok {
+			return invalid("the event does not have the fields its type promises")
 		}
 	}
 
@@ -246,11 +222,15 @@ func (c *Client) dispatchWebhook(ctx context.Context, body []byte, delivery webh
 	}
 	token, tracked := "", false
 	if store := c.webhooks.store; store != nil {
-		claim, err := store.Claim(ctx, id)
+		claim, err := claimWebhook(ctx, store, id)
 		switch {
 		case err != nil:
+			c.logWebhookFailure("farthershore: webhook store could not claim an event", id, eventType, err)
 			return failed(ErrorCodeStoreUnavailable)
 		case claim.State == WebhookClaimStateProcessed:
+			if c.webhooks.onDuplicate != nil {
+				observe(func() { c.webhooks.onDuplicate(ctx, id, eventType) })
+			}
 			return accepted(WebhookOutcomeDuplicate)
 		case claim.State == WebhookClaimStateInFlight:
 			return failed(ErrorCodeInFlight)
@@ -259,8 +239,13 @@ func (c *Client) dispatchWebhook(ctx context.Context, body []byte, delivery webh
 		}
 	}
 	settle := func(processed bool) {
-		if tracked {
-			_ = c.webhooks.store.Settle(context.WithoutCancel(ctx), id, token, processed)
+		if !tracked {
+			return
+		}
+		// This delivery's answer stands: at worst a later one runs the handler
+		// once more.
+		if err := settleWebhook(context.WithoutCancel(ctx), c.webhooks.store, id, token, processed); err != nil {
+			c.logWebhookFailure("farthershore: webhook store could not settle an event", id, eventType, err)
 		}
 	}
 
@@ -281,14 +266,41 @@ func (c *Client) dispatchWebhook(ctx context.Context, body []byte, delivery webh
 	}
 	// A failed known event is retried; an unknown type is never redelivered.
 	settle(!known)
-	safeWarn(func(string) {
-		c.logger.Error("farthershore: webhook handler failed", slog.String(logKeyWebhookID, id),
-			slog.String(logKeyEventType, string(eventType)), slog.Any(logKeyError, err))
-	}, "")
+	c.logWebhookFailure("farthershore: webhook handler failed", id, eventType, err)
 	if known {
 		return failed(ErrorCodeHandlerError)
 	}
 	return accepted(outcome)
+}
+
+// logWebhookFailure logs that the builder's own handler or store failed on a
+// delivery.
+func (c *Client) logWebhookFailure(message, id string, eventType WebhookEventType, err error) {
+	safeWarn(func(message string) {
+		c.logger.Error(message, slog.String(logKeyWebhookID, id),
+			slog.String(logKeyEventType, string(eventType)), slog.Any(logKeyError, err))
+	}, message)
+}
+
+// claimWebhook reports a store that panics as one that failed, so the delivery
+// is answered and retried rather than ending the process.
+func claimWebhook(ctx context.Context, store WebhookStore, id string) (claim WebhookClaim, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("webhook store panicked: %v", recovered)
+		}
+	}()
+	return store.Claim(ctx, id)
+}
+
+// settleWebhook reports a store that panics as one that failed.
+func settleWebhook(ctx context.Context, store WebhookStore, id, token string, processed bool) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("webhook store panicked: %v", recovered)
+		}
+	}()
+	return store.Settle(ctx, id, token, processed)
 }
 
 func runWebhookHandler(ctx context.Context, handler WebhookHandler, event *WebhookEvent) (err error) {
@@ -314,13 +326,15 @@ func (c *Client) ServeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		if r.ContentLength > MaxWebhookBodyBytes {
-			response := webhookError(ErrorCodePayloadTooLarge)
+			response := c.rejectWebhook(r.Context(), webhookTooLarge)
 			writeJSON(w, response.Status, response.Body)
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBodyBytes+1))
 		if err != nil {
-			response := webhookError(ErrorCodeRawBodyUnavailable)
+			response := c.rejectWebhook(r.Context(), WebhookRejection{
+				Code: ErrorCodeRawBodyUnavailable, Detail: "the body could not be read",
+			})
 			writeJSON(w, response.Status, response.Body)
 			return
 		}

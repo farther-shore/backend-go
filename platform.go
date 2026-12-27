@@ -3,7 +3,6 @@ package backend
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,16 +16,26 @@ import (
 	"github.com/farther-shore/backend-go/internal/wire"
 )
 
-// Calls this SDK makes to the Farther Shore API: reading its configuration
-// and the gateway's public keys, and delivering usage reported after a
-// response has been sent. Request verification itself makes no network call
-// once these are cached.
+// Calls this SDK makes to the Farther Shore API: reading its configuration,
+// and delivering usage reported after a response has been sent. Request
+// verification itself makes no network call once the configuration is cached.
 
 const (
-	bootstrapDeadline  = 10 * time.Second
-	jwksDeadline       = 5 * time.Second
+	// bootstrapDeadline bounds a load with no usable configuration to fall back
+	// on, and one forced by an unknown route or environment.
+	bootstrapDeadline = 10 * time.Second
+	// refreshDeadline bounds a refresh for a request that the cached
+	// configuration can serve: one that is due, or that a newer policy version
+	// asks for.
+	refreshDeadline = 2 * time.Second
+	// refreshPause is how long the cached configuration is served before the
+	// next attempt, once a due refresh has failed.
+	refreshPause = 30 * time.Second
+
 	postStreamDeadline = 10 * time.Second
-	healthDeadline     = 5 * time.Second
+	// runtimeReportDeadline bounds a report about this process: its health or
+	// its routes.
+	runtimeReportDeadline = 5 * time.Second
 
 	// Four 10-second attempts and three Retry-After waits capped at 10 seconds.
 	postStreamDeliveryTimeout = 4*postStreamDeadline + 3*10*time.Second
@@ -34,12 +43,9 @@ const (
 	maxResponseBytes = 1 << 20
 
 	bootstrapMinRefresh = 30 * time.Second
-	bootstrapMaxStale   = 300 * time.Second
-
-	jwksCacheTTL      = 5 * time.Minute
-	jwksHardStale     = 15 * time.Minute
-	jwksNegativeCache = 30 * time.Second
-	jwksMaxNegative   = 1000
+	// bootstrapMaxStale is how long past its due refresh a configuration may be
+	// used while refreshing keeps failing.
+	bootstrapMaxStale = 300 * time.Second
 )
 
 // EnvironmentLabel names one of the business's environments.
@@ -94,6 +100,8 @@ type meteringConfig struct {
 	AllowedMeters      []string `json:"allowedMeters"`
 	PerEventMax        float64  `json:"perEventMax"`
 	PostStreamRouteIDs []string `json:"postStreamRouteIds"`
+	// sent records that the configuration has a metering part.
+	sent bool
 	// hasPostStreamRouteIDs records whether the platform said which routes
 	// declare post-stream billing at all.
 	hasPostStreamRouteIDs bool
@@ -108,6 +116,7 @@ func (m *meteringConfig) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return err
 	}
+	m.sent = probe != nil
 	raw, present := probe["postStreamRouteIds"]
 	m.hasPostStreamRouteIDs = present && string(raw) != "null"
 	return nil
@@ -124,27 +133,33 @@ type bootstrapResponse struct {
 	} `json:"backend"`
 	BackendIDs  []string `json:"backendIds"`
 	Environment struct {
+		// ID is the key's one environment, when it has one.
+		ID *string `json:"id"`
+		// Epoch is that environment's version, when the platform sends it.
+		Epoch   *int64              `json:"epoch"`
 		Scope   string              `json:"scope"`
 		Accepts *environmentAccepts `json:"accepts"`
 	} `json:"environment"`
-	Verification struct {
-		JWKSURL             string `json:"jwksUrl"`
-		ClockSkewSeconds    int64  `json:"clockSkewSeconds"`
-		ReplayWindowSeconds int64  `json:"replayWindowSeconds"`
-	} `json:"verification"`
-	Metering meteringConfig `json:"metering"`
-	Routes   []struct {
-		ID string `json:"id"`
-	} `json:"routes"`
-	Lock *struct {
+	Metering meteringConfig  `json:"metering"`
+	Routes   []declaredRoute `json:"routes"`
+	Lock     *struct {
 		SurfaceHash string `json:"surfaceHash"`
 		LockVersion *int64 `json:"lockVersion"`
 	} `json:"lock"`
 	PolicyVersion       string  `json:"policyVersion"`
 	RefreshAfterSeconds float64 `json:"refreshAfterSeconds"`
 
-	backendSet map[string]bool
-	routeSet   map[string]bool
+	routeSet map[string]bool
+}
+
+// declaredRoute is a route the business declares for this backend.
+type declaredRoute struct {
+	ID     string `json:"id"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	// Pending means the platform waits for this backend to say it serves the
+	// route.
+	Pending bool `json:"pending"`
 }
 
 // accepts returns the environments this key may serve. The platform sends it
@@ -170,6 +185,9 @@ func (b *bootstrapResponse) routeIDs() map[string]bool {
 }
 
 func (b *bootstrapResponse) validate() error {
+	if b.Business.ID == "" || b.Environment.Scope == "" || !b.Metering.sent || b.Routes == nil {
+		return errors.New("bootstrap response must include business, environment, metering and routes")
+	}
 	found := false
 	for _, id := range b.BackendIDs {
 		if id == "" {
@@ -205,35 +223,51 @@ func (b *bootstrapResponse) validate() error {
 	return nil
 }
 
-// flight shares one in-progress call between concurrent callers.
+// flight shares one in-progress load between concurrent callers.
 type flight[T any] struct {
 	mu      sync.Mutex
 	current *flightCall[T]
 }
 
 type flightCall[T any] struct {
-	done  chan struct{}
+	done chan struct{}
+	// short is what the caller that started the load said of it.
+	short bool
 	value T
 	err   error
 }
 
-func (f *flight[T]) do(fn func() (T, error)) (T, error) {
-	f.mu.Lock()
-	if call := f.current; call != nil {
-		f.mu.Unlock()
-		<-call.done
-		return call.value, call.err
+// do joins the load in progress, or starts one, and waits for it until ctx
+// ends: the error is ctx's, and the load's own is in the call. The load is
+// nobody's in particular: it runs on its own, so a caller that gives up neither
+// stops it nor fails it for the others. short marks a load with less time than
+// a later caller may be owed.
+func (f *flight[T]) do(ctx context.Context, short bool, load func() (T, error)) (*flightCall[T], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	call := &flightCall[T]{done: make(chan struct{})}
-	f.current = call
+	f.mu.Lock()
+	call := f.current
+	if call == nil {
+		call = &flightCall[T]{done: make(chan struct{}), short: short}
+		f.current = call
+		go f.run(call, load)
+	}
 	f.mu.Unlock()
+	select {
+	case <-call.done:
+		return call, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
-	call.value, call.err = fn()
+func (f *flight[T]) run(call *flightCall[T], load func() (T, error)) {
+	call.value, call.err = load()
 	f.mu.Lock()
 	f.current = nil
 	f.mu.Unlock()
 	close(call.done)
-	return call.value, call.err
 }
 
 type platformError struct {
@@ -262,31 +296,149 @@ type bootstrapClient struct {
 	request   []byte
 	http      *http.Client
 	now       func() time.Time
+	// hasTarget records that request asks for one exact deployment.
+	hasTarget bool
+	// dueDeadline is [refreshDeadline], but for tests.
+	dueDeadline time.Duration
 
 	// current is replaced whole on every refresh, so reading it on each
 	// request takes no lock.
 	current  atomic.Pointer[bootstrapSnapshot]
-	inflight flight[*bootstrapResponse]
+	inflight flight[*bootstrapSnapshot]
+	// failedAt is when a due refresh last failed. It only saves calls: a
+	// process without it asks the platform again.
+	failedAt atomic.Pointer[time.Time]
+	// refused records that the platform rejected the key or answered for
+	// another deployment since the last load that succeeded. Until one does,
+	// nothing is served, however fresh the cached configuration is.
+	refused atomic.Bool
 }
 
 type bootstrapSnapshot struct {
-	config       *bootstrapResponse
+	config *bootstrapResponse
+	// identity is the one the first load fixed; every snapshot carries it.
+	identity     deploymentIdentity
 	fetchedAt    time.Time
 	refreshAfter time.Duration
 }
 
-func (c *bootstrapClient) get() (*bootstrapResponse, error) {
-	if snapshot := c.current.Load(); snapshot != nil && c.now().Sub(snapshot.fetchedAt) < snapshot.refreshAfter {
-		return snapshot.config, nil
+// get returns the configuration, loading it when there is none or it is due
+// for a refresh. A request does not pay for the platform's outage: while the
+// cached configuration is usable, a due refresh is short and rarely repeated.
+func (c *bootstrapClient) get(ctx context.Context) (*bootstrapSnapshot, error) {
+	cached := c.current.Load()
+	if !c.usable(cached) {
+		return c.refresh(ctx)
 	}
-	return c.refresh()
+	if c.age(cached) < cached.refreshAfter {
+		return cached, nil
+	}
+	if failed := c.failedAt.Load(); failed != nil && c.now().Sub(*failed) < refreshPause {
+		return cached, nil
+	}
+	return c.refreshDue(ctx)
 }
 
-// refresh forces one fetch, shared by concurrent callers. It is deliberately
-// not tied to any one request's context: a caller that disconnects must not
-// fail the refresh for everyone waiting on it.
-func (c *bootstrapClient) refresh() (*bootstrapResponse, error) {
-	return c.inflight.do(c.fetch)
+// refresh forces one load with the long deadline, shared by concurrent callers.
+// One that joined a short load which failed is still owed its own.
+func (c *bootstrapClient) refresh(ctx context.Context) (*bootstrapSnapshot, error) {
+	for {
+		//nolint:contextcheck // the load is shared, so no one caller's context may end it
+		call, stopped := c.inflight.do(ctx, false, func() (*bootstrapSnapshot, error) { return c.fetch(bootstrapDeadline) })
+		if stopped != nil {
+			return c.settle(nil, stoppedLoading(stopped))
+		}
+		if call.short && isLoadFailure(call.err) {
+			continue
+		}
+		return c.settle(call.value, call.err)
+	}
+}
+
+// refreshBriefly loads the configuration for a request that can be served
+// either way, so it waits no longer than the short deadline.
+func (c *bootstrapClient) refreshBriefly(ctx context.Context) (*bootstrapSnapshot, error) {
+	snapshot, err := c.loadBriefly(ctx, func(error) {})
+	return c.settle(snapshot, err)
+}
+
+// refreshDue is refreshBriefly for a refresh that is due, and starts the pause
+// when it fails.
+func (c *bootstrapClient) refreshDue(ctx context.Context) (*bootstrapSnapshot, error) {
+	pauseIfFailed := func(err error) {
+		if isLoadFailure(err) {
+			now := c.now()
+			c.failedAt.Store(&now)
+		}
+	}
+	// Recorded by the load as well, since every caller may give up before it ends.
+	snapshot, err := c.loadBriefly(ctx, pauseIfFailed)
+	// A caller that gave up says nothing about the platform.
+	if ctx.Err() == nil {
+		pauseIfFailed(err)
+	}
+	return c.settle(snapshot, err)
+}
+
+// loadBriefly runs a short load, or joins the one in progress. ended is told how
+// a load it started went.
+func (c *bootstrapClient) loadBriefly(ctx context.Context, ended func(error)) (*bootstrapSnapshot, error) {
+	// The wait has the deadline too: the load it joins may be a long one.
+	wait, cancel := context.WithTimeout(ctx, c.dueDeadline)
+	defer cancel()
+	call, stopped := c.inflight.do(wait, true, func() (*bootstrapSnapshot, error) { //nolint:contextcheck // as in refresh
+		snapshot, err := c.fetch(c.dueDeadline)
+		ended(err)
+		return snapshot, err
+	})
+	if stopped != nil {
+		return nil, stoppedLoading(stopped)
+	}
+	return call.value, call.err
+}
+
+// loadFailure is a load that got no usable answer. Any other error of a load is
+// a decision of the platform's, which no cached configuration replaces.
+type loadFailure struct{ cause *Error }
+
+func (f *loadFailure) Error() string { return f.cause.Error() }
+
+func isLoadFailure(err error) bool {
+	var failure *loadFailure
+	return errors.As(err, &failure)
+}
+
+func loadFailed(code ErrorCode, format string, args ...any) error {
+	return &loadFailure{cause: newError(code, format, args...)}
+}
+
+func stoppedLoading(cause error) error {
+	return loadFailed(ErrorCodeJWKSUnavailable, "stopped waiting for the client's configuration: %w", cause)
+}
+
+// settle turns how a load ended into what its caller gets: after a failure, the
+// cached configuration while it is usable.
+func (c *bootstrapClient) settle(loaded *bootstrapSnapshot, err error) (*bootstrapSnapshot, error) {
+	var failure *loadFailure
+	if !errors.As(err, &failure) {
+		return loaded, err
+	}
+	cached := c.current.Load()
+	switch {
+	case c.usable(cached):
+		return cached, nil
+	case cached == nil:
+		return nil, failure.cause
+	default:
+		stale := newError(ErrorCodeJWKSUnavailable,
+			"bootstrap refresh failed with stale cached authorization metadata: %s", failure.cause.Message)
+		stale.cause = failure.cause.cause
+		return nil, stale
+	}
+}
+
+func (c *bootstrapClient) age(snapshot *bootstrapSnapshot) time.Duration {
+	return c.now().Sub(snapshot.fetchedAt)
 }
 
 func (c *bootstrapClient) ageSeconds() (float64, bool) {
@@ -294,21 +446,28 @@ func (c *bootstrapClient) ageSeconds() (float64, bool) {
 	if snapshot == nil {
 		return 0, false
 	}
-	return max(0, c.now().Sub(snapshot.fetchedAt).Seconds()), true
+	return max(0, c.age(snapshot).Seconds()), true
 }
 
-func (c *bootstrapClient) cachedUnlessHardStale(reason string) (*bootstrapResponse, error) {
-	if snapshot := c.current.Load(); snapshot != nil && c.now().Sub(snapshot.fetchedAt) < bootstrapMaxStale {
-		return snapshot.config, nil
-	}
-	return nil, newError(ErrorCodeJWKSUnavailable,
-		"bootstrap refresh failed with stale cached authorization metadata: %s", reason)
+// usable reports whether a configuration may be served: until 300 seconds after
+// its refresh was due, and never while a decision of the platform's stands.
+func (c *bootstrapClient) usable(snapshot *bootstrapSnapshot) bool {
+	return snapshot != nil && !c.refused.Load() && c.age(snapshot) < snapshot.refreshAfter+bootstrapMaxStale
 }
 
 func (c *bootstrapClient) hasCache() bool { return c.current.Load() != nil }
 
-func (c *bootstrapClient) fetch() (*bootstrapResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), bootstrapDeadline)
+// fetch asks the platform once. Its error is a [loadFailure], or a decision.
+func (c *bootstrapClient) fetch(deadline time.Duration) (snapshot *bootstrapSnapshot, err error) {
+	defer func() {
+		// The builder's own HTTP client runs in here. A panic in it must not
+		// end the process.
+		if recovered := recover(); recovered != nil {
+			snapshot, err = nil, loadFailed(ErrorCodeJWKSUnavailable, "the configuration load panicked: %v", recovered)
+		}
+	}()
+	// The load is shared, so no one caller's context may end it.
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(c.request))
 	if err != nil {
@@ -320,10 +479,7 @@ func (c *bootstrapClient) fetch() (*bootstrapResponse, error) {
 
 	res, err := c.http.Do(req)
 	if err != nil {
-		if c.hasCache() {
-			return c.cachedUnlessHardStale(err.Error())
-		}
-		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap request failed: %w", err)
+		return nil, loadFailed(ErrorCodeJWKSUnavailable, "bootstrap request failed: %w", err)
 	}
 	defer res.Body.Close()
 	data, readErr := readBounded(res.Body)
@@ -334,44 +490,45 @@ func (c *bootstrapClient) fetch() (*bootstrapResponse, error) {
 			code, detail = platformErrorDetail(data)
 		}
 		if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+			c.refused.Store(true)
 			return nil, newError(ErrorCodeInvalidToken,
 				"%s was rejected by the platform (HTTP %d): %s", SecretKeyEnv, res.StatusCode, detail)
-		}
-		if c.hasCache() {
-			return c.cachedUnlessHardStale(fmt.Sprintf("HTTP %d: %s", res.StatusCode, detail))
 		}
 		if code == "" {
 			code = ErrorCodeJWKSUnavailable
 		}
-		return nil, newError(code, "bootstrap returned HTTP %d: %s", res.StatusCode, detail)
+		return nil, loadFailed(code, "bootstrap returned HTTP %d: %s", res.StatusCode, detail)
 	}
 	if readErr != nil {
-		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap response could not be read: %w", readErr)
+		return nil, loadFailed(ErrorCodeJWKSUnavailable, "bootstrap response could not be read: %w", readErr)
 	}
 	var body bootstrapResponse
 	if err := json.Unmarshal(data, &body); err != nil {
-		return nil, newError(ErrorCodeJWKSUnavailable, "bootstrap response is not valid JSON: %w", err)
+		return nil, loadFailed(ErrorCodeJWKSUnavailable, "bootstrap response is not valid JSON: %w", err)
 	}
 	if err := body.validate(); err != nil {
-		return nil, newError(ErrorCodeJWKSUnavailable, "%w", err)
+		return nil, loadFailed(ErrorCodeJWKSUnavailable, "%w", err)
 	}
 	body.routeSet = body.routeIDs()
-	body.backendSet = make(map[string]bool, len(body.BackendIDs))
-	for _, id := range body.BackendIDs {
-		body.backendSet[id] = true
-	}
-	if body.Verification.ClockSkewSeconds <= 0 {
-		body.Verification.ClockSkewSeconds = wire.ClockSkewSeconds
-	}
-	if body.Verification.ReplayWindowSeconds <= 0 {
-		body.Verification.ReplayWindowSeconds = wire.ReplayWindowSeconds
+	identity := identityOf(&body, c.hasTarget)
+	if previous := c.current.Load(); previous != nil {
+		// Checked before the new configuration is stored, so one that would
+		// move this client leaves the good one in place.
+		if !previous.identity.keptBy(identity) {
+			c.refused.Store(true)
+			return nil, newError(ErrorCodeEnvironmentMismatch,
+				"a configuration refresh would change the business, backend, environment or environment version this client serves")
+		}
+		identity = previous.identity
 	}
 	refresh := time.Duration(body.RefreshAfterSeconds * float64(time.Second))
 	if refresh < bootstrapMinRefresh {
 		refresh = bootstrapMinRefresh
 	}
-	c.current.Store(&bootstrapSnapshot{config: &body, fetchedAt: c.now(), refreshAfter: refresh})
-	return &body, nil
+	loaded := &bootstrapSnapshot{config: &body, identity: identity, fetchedAt: c.now(), refreshAfter: refresh}
+	c.current.Store(loaded)
+	c.refused.Store(false)
+	return loaded, nil
 }
 
 var knownRuntimeCodes = map[ErrorCode]bool{
@@ -382,150 +539,6 @@ var knownRuntimeCodes = map[ErrorCode]bool{
 	ErrorCodeEnvironmentUnknown: true, ErrorCodeMissingToken: true, ErrorCodeInvalidToken: true,
 	ErrorCodeContextUnverified: true, ErrorCodeMemberSubjectRequired: true,
 	ErrorCodeServiceSubjectRequired: true, ErrorCodeSurfaceNotAllowed: true,
-}
-
-// --- the gateway's public keys (JWKS) --------------------------------------
-
-type jwksClient struct {
-	url  string
-	http *http.Client
-	now  func() time.Time
-
-	// fresh is the key set while it is within its cache lifetime. It is
-	// replaced whole on every refresh, so the usual lookup takes no lock.
-	fresh atomic.Pointer[keySnapshot]
-
-	mu        sync.Mutex
-	keys      map[string]ed25519.PublicKey
-	fetchedAt time.Time
-	fetched   bool
-	negative  map[string]time.Time
-	negOrder  []string
-	inflight  flight[struct{}]
-}
-
-type keySnapshot struct {
-	keys      map[string]ed25519.PublicKey
-	fetchedAt time.Time
-}
-
-func newJWKSClient(url string, client *http.Client, now func() time.Time) *jwksClient {
-	return &jwksClient{url: url, http: client, now: now, negative: map[string]time.Time{}}
-}
-
-func (c *jwksClient) age() time.Duration { return c.now().Sub(c.fetchedAt) }
-
-// getKey returns the public key with the given id. A warm cache is used for
-// five minutes. After that it is refreshed; if the refresh fails, the cached
-// keys keep working until they are fifteen minutes old, and then every
-// request is refused rather than trusting keys that may have been revoked.
-func (c *jwksClient) getKey(kid string) (ed25519.PublicKey, error) {
-	if snapshot := c.fresh.Load(); snapshot != nil && c.now().Sub(snapshot.fetchedAt) < jwksCacheTTL {
-		if key, ok := snapshot.keys[kid]; ok {
-			return key, nil
-		}
-	}
-
-	c.mu.Lock()
-	cached, ok := c.keys[kid]
-	if ok && c.fetched && c.age() < jwksCacheTTL {
-		c.mu.Unlock()
-		return cached, nil
-	}
-	if missedAt, missed := c.negative[kid]; missed && c.now().Sub(missedAt) < jwksNegativeCache {
-		defer c.mu.Unlock()
-		if ok {
-			if c.age() >= jwksHardStale {
-				return nil, c.hardStaleError("cannot be refreshed")
-			}
-			return cached, nil
-		}
-		return nil, newError(ErrorCodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
-	}
-	c.mu.Unlock()
-
-	if _, err := c.inflight.do(func() (struct{}, error) { return struct{}{}, c.fetch() }); err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if key, ok := c.keys[kid]; ok {
-		delete(c.negative, kid)
-		return key, nil
-	}
-	if _, known := c.negative[kid]; !known {
-		for len(c.negOrder) >= jwksMaxNegative {
-			delete(c.negative, c.negOrder[0])
-			c.negOrder = c.negOrder[1:]
-		}
-		c.negOrder = append(c.negOrder, kid)
-	}
-	c.negative[kid] = c.now()
-	return nil, newError(ErrorCodeUnknownKeyID, "signing key '%s' is not present in the JWKS", kid)
-}
-
-func (c *jwksClient) hardStaleError(reason string) *Error {
-	return newError(ErrorCodeJWKSUnavailable,
-		"the gateway's key set is %ds old, past the %ds limit, and %s",
-		int(c.age().Seconds()), int(jwksHardStale.Seconds()), reason)
-}
-
-func (c *jwksClient) fetch() error {
-	keys, err := c.download()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err != nil {
-		if !c.fetched {
-			return newError(ErrorCodeJWKSUnavailable, "the gateway's keys are unavailable on a cold cache: %w", err)
-		}
-		if c.age() >= jwksHardStale {
-			return c.hardStaleError(fmt.Sprintf("the refresh failed: %v", err))
-		}
-		return nil // soft-stale: keep serving the cached keys.
-	}
-	c.keys, c.fetchedAt, c.fetched = keys, c.now(), true
-	c.negative, c.negOrder = map[string]time.Time{}, nil
-	c.fresh.Store(&keySnapshot{keys: keys, fetchedAt: c.fetchedAt})
-	return nil
-}
-
-func (c *jwksClient) download() (map[string]ed25519.PublicKey, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), jwksDeadline)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set(wire.HeaderAccept, wire.ContentTypeJSON)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return nil, fmt.Errorf("key endpoint returned HTTP %d", res.StatusCode)
-	}
-	data, err := readBounded(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	var doc struct {
-		Keys []wire.JWK `json:"keys"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, err
-	}
-	keys := make(map[string]ed25519.PublicKey, len(doc.Keys))
-	for _, key := range doc.Keys {
-		if key.Kid == "" {
-			continue
-		}
-		// A key that cannot be parsed stays listed with no value, so a request
-		// signed with it is refused as malformed, not as an unknown key.
-		keys[key.Kid], _ = key.PublicKey()
-	}
-	return keys, nil
 }
 
 // platformErrorDetail reads the platform's error body. code is set only when

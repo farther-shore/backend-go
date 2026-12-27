@@ -102,6 +102,27 @@ func ExampleContext_MeterStream() {
 	_ = stream
 }
 
+// On a host that stops the process once the response is sent (a function
+// platform, or a container billed per request), end the meter before the
+// handler returns. End waits for the delivery; the detached context keeps it
+// going when the caller has already disconnected.
+func ExampleStreamMeter_End() {
+	stream := func(fsc *backend.Context, w http.ResponseWriter, r *http.Request) error {
+		meter := fsc.MeterStream()
+		for _, token := range []string{"Hello", ", ", "world"} {
+			err := meter.Add(backend.Usage{Meter: "model_usage", Values: map[string]int64{"output_tokens": 1}})
+			if err != nil {
+				return err
+			}
+			fmt.Fprint(w, token)
+			_ = http.NewResponseController(w).Flush()
+		}
+		_, err := meter.End(context.WithoutCancel(r.Context()))
+		return err
+	}
+	_ = stream
+}
+
 func ExampleUsage_unitsConsumed() {
 	charge := func(fsc *backend.Context, _ http.ResponseWriter, r *http.Request) error {
 		_, err := fsc.Report(r.Context(), backend.Usage{UnitsConsumed: map[string]string{"credits": "7.5"}})
@@ -156,10 +177,99 @@ func ExampleWithLogger() {
 	_ = fs
 }
 
-func ExampleWithEnvironments() {
-	// Production only. Without the option, the client serves every
+// Binding a process to one deployment.
+func ExampleWithBackend() {
+	fs, err := backend.New(
+		backend.WithBackend("api"), // the backend's slug or id
+		backend.WithEnvironment(backend.Production()),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = fs
+}
+
+func ExampleWithEnvironment() {
+	// One preview only. Without the option, the client serves every
 	// environment its secret key serves.
-	fs, err := backend.New(backend.WithEnvironments(backend.Production()))
+	fs, err := backend.New(backend.WithEnvironment(backend.Preview("pr-41")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = fs
+}
+
+func ExampleClient_ReadyWithRoutes() {
+	start := func(ctx context.Context, fs *backend.Client) error {
+		report, err := fs.ReadyWithRoutes(ctx,
+			backend.Route{Method: http.MethodPost, Path: "/v1/widgets"},
+			backend.Route{Method: http.MethodGet, Path: "/v1/widgets/{id}"},
+		)
+		if err != nil {
+			return err // the configuration did not load
+		}
+		if !report.InSync {
+			slog.Warn("this process does not serve exactly the declared routes")
+		}
+		return nil
+	}
+	_ = start
+}
+
+// sandbox is work that goes on after the request that started it.
+type sandbox struct {
+	ID, SubscriberID, ReportURL string
+}
+
+func (*sandbox) Stop() {}
+
+func ExampleClient_ReportBackgroundUsage() {
+	start := func(fsc *backend.Context, sandbox *sandbox) {
+		sandbox.SubscriberID = fsc.SignedContext.SubscriberID
+		sandbox.ReportURL = fsc.ReportURL
+	}
+	report := func(ctx context.Context, client *backend.Client, sandbox *sandbox) error {
+		minute := time.Now().Truncate(time.Minute)
+		result, err := client.ReportBackgroundUsage(ctx, backend.BackgroundUsage{
+			Source:       "sandbox_compute",
+			SubscriberID: sandbox.SubscriberID,
+			ReportURL:    sandbox.ReportURL,
+			EventID:      sandbox.ID + ":" + minute.Format(time.RFC3339),
+			OccurredAt:   minute,
+			Usage:        backend.Usage{UnitsConsumed: map[string]string{"compute_ms": "60000"}},
+		})
+		if err != nil {
+			return err // not confirmed
+		}
+		if result.Stop {
+			sandbox.Stop()
+		}
+		return nil
+	}
+	_, _ = start, report
+}
+
+func ExampleVerifyWebhook() {
+	verify := func(secretKey string, r *http.Request, body []byte) error {
+		verified, err := backend.VerifyWebhook(secretKey, backend.WebhookRequest{
+			Header: func(name string) (string, bool) { return r.Header.Get(name), r.Header.Get(name) != "" },
+			Body:   body, // the raw bytes, before any parsing
+		})
+		if err != nil {
+			return err // a *backend.WebhookVerificationError
+		}
+		fmt.Println(verified.Type, verified.BusinessID)
+		return nil
+	}
+	_ = verify
+}
+
+func ExampleWithRejectedWebhookHandler() {
+	fs, err := backend.New(backend.WithRejectedWebhookHandler(
+		func(ctx context.Context, rejection backend.WebhookRejection) {
+			slog.WarnContext(ctx, "webhook refused", "verification", rejection.Verification,
+				"code", rejection.Code, "detail", rejection.Detail)
+		}))
 	if err != nil {
 		log.Fatal(err)
 	}

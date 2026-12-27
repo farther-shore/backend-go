@@ -15,19 +15,19 @@ import (
 // as one backed by an atomic set-if-absent with an expiry of
 // [NonceRetention].
 type NonceStore interface {
-	// CheckAndRemember reports whether id was already seen within the replay
-	// window, and remembers it if not. An error refuses the request: a store
+	// CheckAndRemember reports whether id was already seen within
+	// [NonceRetention], and remembers it if not. An error refuses the request: a store
 	// that cannot answer never lets a request through.
 	CheckAndRemember(ctx context.Context, id string) (seen bool, err error)
 }
 
 // NonceRetention is how long a [NonceStore] must remember an accepted
-// request id: 605 seconds, two replay windows plus the clock-skew allowance.
-// An id is first accepted anywhere inside the signature's window, and the
-// signature stays valid until the far edge of it. A store that forgets an id
+// request id: 70 seconds, the signature window plus the clock-skew allowance
+// on both sides. A request can be accepted as early as 5 seconds before its
+// signed time and as late as 65 seconds after it. A store that forgets an id
 // sooner lets a captured request be replayed once more just before its
 // signature expires.
-const NonceRetention = (2*wire.ReplayWindowSeconds + wire.ClockSkewSeconds) * time.Second
+const NonceRetention = (wire.SignatureWindowSeconds + 2*wire.ClockSkewSeconds) * time.Second
 
 const (
 	defaultNonceMaxEntries = 250_000
@@ -91,7 +91,7 @@ func (s *MemoryNonceStore) CheckAndRemember(_ context.Context, id string) (bool,
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	if previous, ok := shard.seen[id]; ok {
-		if at.Sub(previous) < s.ttl {
+		if at.Sub(previous) <= s.ttl {
 			return true, nil
 		}
 		delete(shard.seen, id)
@@ -119,7 +119,7 @@ func (s *MemoryNonceStore) Len() int {
 func (s *nonceShard) evictExpired(at time.Time, ttl time.Duration) {
 	drop := 0
 	for _, entry := range s.order {
-		if at.Sub(entry.at) < ttl {
+		if at.Sub(entry.at) <= ttl {
 			break
 		}
 		// An id that expired and was accepted again has a newer entry later in

@@ -278,6 +278,21 @@ func (r *reporter) closeResponse() {
 	}
 }
 
+// discardStamped takes back the usage attached to a response that will not
+// be the handler's answer, with the product events and costs that rode it.
+func (r *reporter) discardStamped() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if remover, ok := r.response.(ResponseHeaderRemover); ok && r.hasStampedUsage() {
+		remover.Unset(wire.HeaderMetering, wire.HeaderMeteringSignature, wire.HeaderMeteringToken)
+	}
+	r.stamped, r.stampedUnits = nil, nil
+	r.events, r.costs = nil, nil
+	if r.phase == phaseStamped {
+		r.phase = phaseOpen
+	}
+}
+
 func (r *reporter) responseOpen() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -383,10 +398,16 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 	return r.wait(ctx, done)
 }
 
+// stoppedWaiting is the error of a caller whose ctx ended before the delivery
+// it waited for. The delivery goes on without it.
+func stoppedWaiting(ctx context.Context) *ReportError {
+	return notDelivered("stopped waiting while the usage was still being delivered: %w", ctx.Err())
+}
+
 func (r *reporter) wait(ctx context.Context, done <-chan struct{}) (ReportResult, error) {
 	select {
 	case <-ctx.Done():
-		return ReportResult{}, ctx.Err()
+		return ReportResult{}, stoppedWaiting(ctx)
 	case <-done:
 		if r.pendingErr != nil {
 			return ReportResult{}, r.pendingErr

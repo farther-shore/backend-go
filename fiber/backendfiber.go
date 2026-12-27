@@ -20,6 +20,8 @@ package backendfiber
 import (
 	"bufio"
 	"errors"
+	"fmt"
+	"strings"
 
 	backend "github.com/farther-shore/backend-go"
 	"github.com/gofiber/fiber/v3"
@@ -29,7 +31,7 @@ type localsKey struct{}
 
 // Middleware verifies every request before it reaches a handler. A request
 // that fails is answered with the error's status and the JSON body
-// {"error": "<code>"}.
+// {"error": "<code>"}, and logged as a warning.
 //
 // For a request that passes, read the verified [backend.Context] with
 // [FromContext]; the inbound x-fs-* headers are removed. A [*backend.Error]
@@ -37,9 +39,17 @@ type localsKey struct{}
 // [backend.RequirePermission], is answered the same way. Other errors go to
 // the app's own error handler.
 //
-// Send a metered streaming response with [SendStreamWriter].
+// Send a metered streaming response with [SendStreamWriter]. A stream sent
+// with c.SendStreamWriter instead has its meter ended when the handler
+// returns, before the writer has run, so usage added inside it is refused.
+//
+// Mounting it twice is harmless: a request that is already verified passes
+// straight through.
 func Middleware(fs *backend.Client) fiber.Handler {
 	return func(c fiber.Ctx) error {
+		if FromContext(c) != nil {
+			return c.Next()
+		}
 		request := c.Request()
 		path := string(request.URI().PathOriginal())
 		header := func(name string) (string, bool) {
@@ -49,7 +59,7 @@ func Middleware(fs *backend.Client) fiber.Handler {
 			}
 			return string(values[0]), true
 		}
-		if path == backend.WebhookPath {
+		if fs.PublicPath(path) == backend.WebhookPath {
 			response := fs.HandleWebhook(c.Context(), backend.WebhookRequest{
 				Method: c.Method(), Header: header, Body: c.BodyRaw(),
 			})
@@ -66,14 +76,48 @@ func Middleware(fs *backend.Client) fiber.Handler {
 			Header:   header,
 			Response: responseHeaders{c},
 		}
+		// Fiber has usually buffered the body already; the signature is still
+		// proven before the SDK touches it.
+		if err := fs.CheckSignature(c.Context(), &input); err != nil {
+			answered := refuse(c, err)
+			fs.LogRefusal(err)
+			return answered
+		}
 		if backend.BodyHashExempt(c.Get(fiber.HeaderContentType)) {
 			input.BodyExempt = true
 		} else {
 			input.Body = c.BodyRaw()
+			// With StreamRequestBody, Fiber finds a body over its BodyLimit
+			// only now, answers 413 itself and returns its error text as the
+			// body. Keep the 413, in the SDK's shape.
+			if c.Response().StatusCode() == fiber.StatusRequestEntityTooLarge {
+				err := &backend.Error{Code: backend.ErrorCodeBodyTooLarge, Status: fiber.StatusRequestEntityTooLarge, Message: "request body exceeds the app's BodyLimit"}
+				answered := refuse(c, err)
+				fs.LogRefusal(err)
+				return answered
+			}
+			// With StreamRequestBody, a middleware that read the stream first
+			// leaves fewer bytes than the request declared. Verifying what is
+			// left would accept a body added to a request signed as having none.
+			if missing := request.Header.ContentLength() - len(input.Body); missing > 0 {
+				err := &backend.Error{
+					Code:   backend.ErrorCodeRawBodyUnavailable,
+					Status: fiber.StatusBadRequest,
+					Message: fmt.Sprintf(
+						"request body is %d bytes short of its declared length; read it only after the SDK has verified it",
+						missing,
+					),
+				}
+				answered := refuse(c, err)
+				fs.LogRefusal(err)
+				return answered
+			}
 		}
 		verified, err := fs.VerifyRequest(c.Context(), input)
 		if err != nil {
-			return refuse(c, err)
+			answered := refuse(c, err)
+			fs.LogRefusal(err)
+			return answered
 		}
 
 		var platformHeaders []string
@@ -90,20 +134,31 @@ func Middleware(fs *backend.Client) fiber.Handler {
 
 		// Deferred so it also runs when a handler panics. Fiber reuses its
 		// context for the next request, so the SDK must stop using it here.
+		failed := true
 		defer func() {
 			// A stream sent with SendStreamWriter finishes its own meter when
 			// the writer returns. Every other response, including a body
 			// stream sent another way, is finished here while its headers can
 			// still carry the usage.
-			if c.Locals(streamKey{}) == nil {
-				verified.Finish()
+			if c.Locals(streamKey{}) != nil {
+				return
 			}
+			// A panic, or an error the app's handler answers as a 5xx, is no
+			// result: the usage attached to the response is taken back.
+			if failed {
+				verified.Abandon()
+				return
+			}
+			verified.Finish()
 		}()
 		err = c.Next()
 		var refused *backend.Error
 		if errors.As(err, &refused) {
 			err = refuse(c, err)
+			failed = false
+			return err
 		}
+		failed = failure(err)
 		return err
 	}
 }
@@ -149,7 +204,62 @@ func SendStreamWriter(c fiber.Ctx, write func(w *bufio.Writer)) error {
 	})
 }
 
+// Routes returns the routes registered on app, for
+// [backend.Client.ReadyWithRoutes]. Call it once every route is registered,
+// and leave out any the gateway does not call, such as a health check.
+//
+// Fiber adds a HEAD route for each GET route by itself; those are left out.
+func Routes(app *fiber.App) []backend.Route {
+	registered := app.GetRoutes(true) // without middleware
+	gets := map[string]bool{}
+	for _, route := range registered {
+		if route.Method == fiber.MethodGet {
+			gets[route.Path] = true
+		}
+	}
+	routes := make([]backend.Route, 0, len(registered))
+	for _, route := range registered {
+		if route.Method == fiber.MethodHead && gets[route.Path] {
+			continue
+		}
+		segments := strings.Split(route.Path, "/")
+		for i, segment := range segments {
+			segments[i] = routeSegment(segment)
+		}
+		routes = append(routes, backend.Route{Method: route.Method, Path: strings.Join(segments, "/")})
+	}
+	return routes
+}
+
+// routeSegment writes one segment of a Fiber path the way [backend.Route]
+// does: a constraint and an optional mark are dropped, and a wildcard matches
+// the rest of the path.
+func routeSegment(segment string) string {
+	if segment == "*" || segment == "+" {
+		return "**"
+	}
+	if !strings.HasPrefix(segment, ":") {
+		return segment
+	}
+	name, _, _ := strings.Cut(segment, "<")
+	return strings.TrimSuffix(name, "?")
+}
+
 type streamKey struct{}
+
+// failure reports whether an error a handler returned is answered as a 5xx.
+// An error the app raised with a lower status, such as fiber.ErrNotFound, is
+// an answer the app chose.
+func failure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var chosen *fiber.Error
+	if errors.As(err, &chosen) {
+		return chosen.Code >= fiber.StatusInternalServerError
+	}
+	return true
+}
 
 func refuse(c fiber.Ctx, err error) error {
 	status, body := backend.ErrorResponse(err)
@@ -165,6 +275,13 @@ func (h responseHeaders) Open() bool { return true }
 func (h responseHeaders) Set(headers map[string]string) bool {
 	for name, value := range headers {
 		h.c.Set(name, value)
+	}
+	return true
+}
+
+func (h responseHeaders) Unset(names ...string) bool {
+	for _, name := range names {
+		h.c.Response().Header.Del(name)
 	}
 	return true
 }

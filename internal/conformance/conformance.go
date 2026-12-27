@@ -128,8 +128,17 @@ func Run(t *testing.T, start func(fs *backend.Client, ran func()) App) {
 			}
 			req := build()
 			var options []backendtest.SignOption
-			if tc.Request.Signing == "valid" || tc.Request.Signing == "valid-stream-marker" {
-				options = append(options, backendtest.Member(s.Caller.Org, s.Caller.Subject, s.Caller.Permissions...))
+			member := backendtest.Member(s.Caller.Org, s.Caller.Subject, s.Caller.Permissions...)
+			switch tc.Request.Signing {
+			case "valid", "valid-stream-marker":
+				options = append(options, member)
+			case "valid-other-key":
+				options = append(options, member, backendtest.ForSecretKey(backendtest.SecretKey+"_other"))
+			case "bad-signature":
+				options = append(options, member, backendtest.SentAs("another-request"))
+			case "valid-no-caller", "none":
+			default:
+				t.Fatalf("this suite does not know the signing %q", tc.Request.Signing)
 			}
 			if tc.Request.SignedBody != nil {
 				options = append(options, backendtest.SignedBody([]byte(*tc.Request.SignedBody)))

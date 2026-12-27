@@ -7,17 +7,20 @@ package wire
 
 // Request headers the gateway signs, and response headers that carry usage.
 const (
-	HeaderSignature     = "x-fs-signature"
-	HeaderKeyID         = "x-fs-key-id"
-	HeaderRequestID     = "x-fs-request-id"
-	HeaderTimestamp     = "x-fs-timestamp"
-	HeaderBusinessID    = "x-fs-business-id"
-	HeaderEnvironmentID = "x-fs-environment-id"
-	HeaderBackendID     = "x-fs-backend-id"
-	HeaderRouteID       = "x-fs-route-id"
-	HeaderPolicyVersion = "x-fs-policy-version"
-	HeaderBodyHash      = "x-fs-body-hash"
-	HeaderContext       = "x-fs-context"
+	HeaderSignature        = "x-fs-signature-v2"
+	HeaderCertificate      = "x-fs-certificate"
+	HeaderKeyIDs           = "x-fs-key-ids"
+	HeaderEnvironmentEpoch = "x-fs-environment-epoch"
+	HeaderReportURL        = "x-fs-report-url"
+	HeaderRequestID        = "x-fs-request-id"
+	HeaderTimestamp        = "x-fs-timestamp"
+	HeaderBusinessID       = "x-fs-business-id"
+	HeaderEnvironmentID    = "x-fs-environment-id"
+	HeaderBackendID        = "x-fs-backend-id"
+	HeaderRouteID          = "x-fs-route-id"
+	HeaderPolicyVersion    = "x-fs-policy-version"
+	HeaderBodyHash         = "x-fs-body-hash"
+	HeaderContext          = "x-fs-context"
 
 	HeaderMetering          = "x-fs-metering"
 	HeaderMeteringSignature = "x-fs-metering-sig"
@@ -31,18 +34,12 @@ const (
 	HeaderPrefix = "x-fs-"
 )
 
-// Standard Webhooks signature headers.
+// Headers of a signed webhook delivery. It also carries [HeaderCertificate]
+// and [HeaderKeyIDs].
 const (
-	HeaderWebhookID        = "webhook-id"
-	HeaderWebhookTimestamp = "webhook-timestamp"
-	HeaderWebhookSignature = "webhook-signature"
-
-	// WebhookSignatureVersion prefixes each signature in webhook-signature.
-	WebhookSignatureVersion = "v1"
-	// WebhookSignatureSeparator separates the version from the signature,
-	// and SignatureListSeparator separates signatures.
-	WebhookSignatureSeparator = ","
-	SignatureListSeparator    = " "
+	HeaderWebhookSignature = "x-fs-webhook-signature"
+	HeaderWebhookID        = "x-fs-webhook-id"
+	HeaderWebhookTimestamp = "x-fs-webhook-timestamp"
 )
 
 // Standard HTTP header names and values.
@@ -66,8 +63,7 @@ const (
 	DefaultAPIURL      = "https://core.farthershore.com"
 	BootstrapPath      = "/v1/runtime/bootstrap"
 	HealthPath         = "/v1/runtime/health"
-	WebhookSecretsPath = "/v1/runtime/webhook-secrets"
-	JWKSPath           = "/.well-known/jwks.json"
+	DriftPath          = "/v1/runtime/drift"
 	MeteringEventsPath = "/v1/metering/events"
 )
 
@@ -83,6 +79,16 @@ const (
 	FieldInstanceID  = "instanceId"
 	FieldSDKVersion  = "sdkVersion"
 	FieldSDKLanguage = "sdkLanguage"
+
+	// FieldTarget names the one deployment a client is bound to, by its
+	// FieldBackend and FieldEnvironment.
+	FieldTarget      = "target"
+	FieldBackend     = "backend"
+	FieldEnvironment = "environment"
+
+	// FieldReason says why a signature was refused, when that is more than
+	// its error code says.
+	FieldReason = "reason"
 
 	// SDKLanguage is the language this SDK reports to the platform.
 	SDKLanguage = "go"
@@ -129,20 +135,19 @@ const (
 	DecisionDeny  = "deny"
 )
 
-// Secret prefixes and key scopes.
+// Secret key prefixes and key scopes.
 const (
 	SecretKeyLivePrefix = "fsrt_live_"
 	SecretKeyTestPrefix = "fsrt_test_"
 
-	WebhookSecretPrefix         = "fswh_"
-	StandardWebhookSecretPrefix = "whsec_"
-
 	// ScopeAll covers every environment; ScopeNonProduction covers every
 	// preview; ScopeKindPrefix starts a scope that covers one environment
-	// kind. A scope that covers production only is spelled like that kind.
-	ScopeAll           = "all"
-	ScopeNonProduction = "non-production"
-	ScopeKindPrefix    = "kind:"
+	// kind, and ScopeEnvironmentPrefix one that covers a single preview. A
+	// scope that covers production only is spelled like that kind.
+	ScopeAll               = "all"
+	ScopeNonProduction     = "non-production"
+	ScopeKindPrefix        = "kind:"
+	ScopeEnvironmentPrefix = "env:"
 )
 
 // Product analytics batch transport and usage-signing key derivation.

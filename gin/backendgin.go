@@ -14,6 +14,8 @@
 package backendgin
 
 import (
+	"strings"
+
 	backend "github.com/farther-shore/backend-go"
 	"github.com/gin-gonic/gin"
 )
@@ -24,15 +26,34 @@ type contextKey struct{}
 
 // Middleware verifies every request before it reaches a handler. A request
 // that fails is aborted with the error's status and the JSON body
-// {"error": "<code>"}.
+// {"error": "<code>"}, and logged as a warning.
 //
 // For a request that passes, read the verified [backend.Context] with
 // [FromContext]. The inbound x-fs-* headers are removed, and the body is left
 // readable for binding. Register it with router.Use so it also covers
 // requests that match no route.
+//
+// Mounting it twice is harmless: a request that is already verified, here or
+// by [backend.Client.Middleware] around the engine, passes straight through.
+//
+// Gin answers a trailing-slash or fixed-path redirect before any middleware
+// runs, so an unsigned request for such a path gets the redirect instead of
+// a 401. No handler runs. Set the engine's RedirectTrailingSlash and
+// RedirectFixedPath to false to have every request verified first.
 func Middleware(fs *backend.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if path, _ := backend.Target(c.Request); path == backend.WebhookPath {
+		if FromContext(c) != nil {
+			c.Next()
+			return
+		}
+		// Verified by the net/http middleware around the engine, which also
+		// owns the response: only make the context reachable from Gin.
+		if verified := backend.FromContext(c.Request.Context()); verified != nil {
+			c.Set(contextKey{}, verified)
+			c.Next()
+			return
+		}
+		if path, _ := backend.Target(c.Request); fs.PublicPath(path) == backend.WebhookPath {
 			fs.ServeWebhook(c.Writer, c.Request)
 			c.Abort()
 			return
@@ -40,14 +61,24 @@ func Middleware(fs *backend.Client) gin.HandlerFunc {
 		verified, err := fs.VerifyHTTP(c.Request, responseHeaders{c.Writer})
 		if err != nil {
 			Abort(c, err)
+			fs.LogRefusal(err)
 			return
 		}
 		c.Set(contextKey{}, verified)
 		c.Request = c.Request.WithContext(backend.NewContext(c.Request.Context(), verified))
-		// Deferred so it also runs when a handler panics. After it, the SDK no
-		// longer touches Gin's writer.
-		defer verified.Finish()
+		// Deferred so it also runs when a handler panics, which drops the
+		// usage: the caller got no result. After it, the SDK no longer
+		// touches Gin's writer.
+		returned := false
+		defer func() {
+			if returned {
+				verified.Finish()
+				return
+			}
+			verified.Abandon()
+		}()
 		c.Next()
+		returned = true
 	}
 }
 
@@ -86,6 +117,23 @@ func Abort(c *gin.Context, err error) {
 	c.AbortWithStatusJSON(status, body)
 }
 
+// Routes returns the routes registered on engine, for
+// [backend.Client.ReadyWithRoutes]. Call it once every route is registered,
+// and leave out any the gateway does not call, such as a health check.
+func Routes(engine *gin.Engine) []backend.Route {
+	registered := engine.Routes()
+	routes := make([]backend.Route, len(registered))
+	for i, route := range registered {
+		path := route.Path
+		// Gin's named wildcard matches the rest of the path.
+		if start := strings.LastIndex(path, "/*"); start >= 0 {
+			path = path[:start] + "/**"
+		}
+		routes[i] = backend.Route{Method: route.Method, Path: path}
+	}
+	return routes
+}
+
 // responseHeaders lets usage ride the response until Gin has written its
 // head. The SDK stops using it when the handler returns, because Gin reuses
 // the writer for the next request.
@@ -99,6 +147,16 @@ func (h responseHeaders) Set(headers map[string]string) bool {
 	}
 	for name, value := range headers {
 		h.writer.Header().Set(name, value)
+	}
+	return true
+}
+
+func (h responseHeaders) Unset(names ...string) bool {
+	if h.writer.Written() {
+		return false
+	}
+	for _, name := range names {
+		h.writer.Header().Del(name)
 	}
 	return true
 }

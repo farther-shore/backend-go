@@ -260,7 +260,14 @@ func TestReadmeListsEveryErrorCodeAndFollowsTheOutline(t *testing.T) {
 		}
 		listed[strings.Trim(strings.TrimSpace(cells[1]), "`")] = strings.TrimSpace(cells[2])
 	}
-	for _, section := range loadVocabulary(t).ErrorCodes {
+	vocabulary := loadVocabulary(t)
+	for _, reason := range vocabulary.ValueSets["SignatureRefusalReason"].Values {
+		if _, ok := listed[reason]; !ok {
+			t.Errorf("README Errors section does not explain the reason %s", reason)
+		}
+		delete(listed, reason)
+	}
+	for _, section := range vocabulary.ErrorCodes {
 		for code, status := range section.Codes {
 			want := "none"
 			if status != nil {

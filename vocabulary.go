@@ -138,6 +138,26 @@ func StatusForCode(code ErrorCode) (status int, ok bool) {
 	return status, ok
 }
 
+// SignatureRefusalReason says more about a refused signature than its
+// [ErrorCode] does. It is the "reason" in the error's Details and in the
+// answer's body.
+type SignatureRefusalReason string
+
+const (
+	// SignatureRefusalReasonCertificateInvalid means the signing certificate
+	// is malformed, forged, or for another purpose.
+	SignatureRefusalReasonCertificateInvalid SignatureRefusalReason = "certificate_invalid"
+	// SignatureRefusalReasonUnknownPlatformRoot means the certificate names a
+	// platform root this release does not trust. Upgrade the SDK.
+	SignatureRefusalReasonUnknownPlatformRoot SignatureRefusalReason = "unknown_platform_root"
+	// SignatureRefusalReasonCertificateExpired means the certificate is
+	// outside its validity period. Check this host's clock.
+	SignatureRefusalReasonCertificateExpired SignatureRefusalReason = "certificate_expired"
+	// SignatureRefusalReasonKeyNotAuthorized means the request does not name
+	// this client's secret key. Check that the key is current.
+	SignatureRefusalReasonKeyNotAuthorized SignatureRefusalReason = "key_not_authorized"
+)
+
 // Transport says how a usage report reached the platform.
 type Transport string
 
@@ -244,14 +264,16 @@ const (
 	// WebhookVerificationReasonMissingHeaders means a signature header is
 	// absent. It is answered with 400.
 	WebhookVerificationReasonMissingHeaders WebhookVerificationReason = "missing_headers"
-	// WebhookVerificationReasonInvalidTimestamp means webhook-timestamp is
-	// not a number of seconds. It is answered with 401.
+	// WebhookVerificationReasonInvalidTimestamp means the timestamp header
+	// is not a number of seconds. It is answered with 401.
 	WebhookVerificationReasonInvalidTimestamp WebhookVerificationReason = "invalid_timestamp"
 	// WebhookVerificationReasonTimestampOutOfTolerance means the delivery was
-	// signed more than five minutes from now. It is answered with 401.
+	// signed outside the signature window: more than 60 seconds ago, give or
+	// take 5 seconds of clock difference. It is answered with 401.
 	WebhookVerificationReasonTimestampOutOfTolerance WebhookVerificationReason = "timestamp_out_of_tolerance"
-	// WebhookVerificationReasonNoMatchingSignature means no signature matches
-	// a signing secret. It is answered with 401.
+	// WebhookVerificationReasonNoMatchingSignature means the signature or its
+	// certificate is not good for this body and this secret key. It is answered
+	// with 401.
 	WebhookVerificationReasonNoMatchingSignature WebhookVerificationReason = "no_matching_signature"
 )
 

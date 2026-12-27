@@ -6,6 +6,164 @@ break the API, and every break is listed here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+Farther Shore now signs requests and webhooks with platform signatures v2, and
+sends nothing else. **Every earlier version refuses every request and webhook;
+upgrade to this one.** Verifying needs no key download and no webhook secret:
+the SDK carries the public keys it trusts, and your secret key is the only
+value to configure.
+
+### Breaking changes
+
+- Requests are verified with platform signatures v2 only. A signature is good
+  for 60 seconds, give or take 5 seconds of clock difference, instead of five
+  minutes. Keep your hosts' clocks in sync.
+- `NonceRetention` is 70 seconds (was 605). A shared `NonceStore` that uses the
+  constant needs no change; replace a hard-coded `605` with `70`, or better,
+  with the constant.
+- `WithEnvironments(...)` and `AllPreviews()` are removed. Write
+  `WithEnvironment(backend.Production())` or
+  `WithEnvironment(backend.Preview("pr-41"))` to serve one environment, and no
+  option to serve every environment the secret key serves. To serve several but
+  not all, check `Context.Environment` in a middleware of your own.
+- `Preview(name)` matches a preview's name, such as `pr-41`, as well as its slug
+  and id.
+- When the platform cannot be reached, the cached configuration keeps working
+  for five minutes after its refresh was due, not five minutes after it was
+  loaded. While it is usable, a request waits at most 2 seconds for a refresh
+  that is due, and after a failed one no request waits for the next 30 seconds.
+  A request under a newer policy version, on a route the client knows, waits at
+  most 2 seconds too.
+- When the platform rejects the secret key, or answers for another deployment,
+  every request is refused until a configuration load succeeds, even while the
+  cached configuration is fresh. A request for a new route or environment that
+  finds this out is refused with `invalid_token` or `environment_mismatch`.
+- `Preview(name)` refuses names that stand for production or for several
+  environments, such as `production`, `all` and `*`: `New` returns
+  `invalid_configuration`. A name that fits two previews, such as one's name and
+  another's slug, selects neither: the request is refused with
+  `environment_mismatch`.
+- `WithWebhookSecrets(...)` is removed. Delete it: webhooks are signed for your
+  secret key, and there is no signing secret to load, configure or rotate.
+- A request for a backend other than the client's own is always refused with
+  `route_mismatch`. The client no longer accepts several backends.
+- Usage reported after the response has started is delivered to the address the
+  gateway signed into the request.
+- A `Report` or `StreamMeter.End` that stops waiting because its context ended
+  returns a `*ReportError` that wraps `ctx.Err()`, not `ctx.Err()` itself. Write
+  `errors.Is(err, context.Canceled)` instead of `err == context.Canceled`. The
+  delivery still goes on.
+- `clock_skew`, `webhook_secrets_unavailable` and `webhook_secret_missing` are
+  still defined but no longer returned. A signature outside its window is
+  `expired_signature`.
+- `backendtest`: `Platform.WebhookSecret`, `WebhookSecret(...)` and
+  `ProductionOnlyWebhooks()` are removed; use `WebhookForSecretKey(key)` to sign
+  a webhook that must be refused, and `ProductionOnly()` for a production-only
+  key. `SignWebhook(req, secret, id, at, body)` is now the method
+  `platform.SignWebhook(req, body, options...)`. `Platform.AddBackend` is
+  removed: a client serves one backend. `Platform.URL` is an `https` address;
+  reach it with `platform.HTTPClient()`.
+
+### Added
+
+- `WithBackend(name)` with `WithEnvironment(selector)` binds a client to one
+  exact deployment. A request or webhook for another backend, environment or
+  environment version is refused. A later configuration that names another
+  deployment is never used: requests are refused with `environment_mismatch`
+  until one names the client's own deployment again.
+- `WithBasePath("/api")` serves a backend whose origin has a path, such as
+  `https://example.com/api`. The gateway signs the path your customer called, so
+  every request, webhook and usage report was refused when your host passed the
+  prefix on. Write the path percent-encoded, as it appears in the URL.
+  `Client.PublicPath` gives an adapter of your own the path without it; compare
+  that with `WebhookPath`.
+- `Context.ReportURL` and `Context.EnvironmentEpoch`. With `ReportURL`,
+  `Client.ReportBackgroundUsage` works: save it with the work it bills.
+- `SignatureRefusalReason` says why a signature was refused:
+  `key_not_authorized`, `unknown_platform_root`, `certificate_expired` or
+  `certificate_invalid`. It is the `reason` in the error's `Details` and in the
+  answer.
+- `VerifyWebhook(secretKey, request)` checks a webhook without a client, and
+  returns a `*WebhookVerificationError` when it is not accepted.
+- `WithRejectedWebhookHandler` and `WithDuplicateWebhookHandler` observe
+  deliveries that never reach a handler.
+- `Client.ReadyWithRoutes(ctx, routes...)` compares the routes a process serves
+  with the declared ones and reports a difference. `backendgin.Routes(engine)`
+  and `backendfiber.Routes(app)` list an app's routes.
+- Every refused request is logged once at `Warn`, with its code, reason and
+  message. `Client.LogRefusal` does the same for an adapter of your own.
+- `PlatformRoot`, `PinnedPlatformRoots()` and `WithTrustedRoots(...)`, for tests
+  that sign their own requests.
+- `backendtest`: `ForSecretKey`, `Epoch`, `WebhookForSecretKey`,
+  `Platform.AddPreview`, `Platform.Root` and `Platform.HTTPClient`.
+- `Context.Abandon` and `ResponseHeaderRemover`, for integrating a framework
+  that has no adapter: they end a request whose handler failed.
+- `Client.Flush(ctx)` waits for usage still being delivered and leaves the
+  client open. Call it before a handler returns on a host that stops the
+  process once a response is sent. It returns the context's error if the
+  deadline comes first.
+- `Client.CheckSignature` proves a signature from the headers alone, for an
+  adapter of your own to call before it reads a body. `VerifyRequest` does
+  not repeat the work.
+- `backendtest.SentAs` signs a request whose signature does not verify.
+- The `net/http` response writer keeps `io.ReaderFrom`, so `io.Copy` and
+  `http.ServeContent` keep the server's fast file copy.
+- README: recipes for chi, gorilla/mux and Echo, tested against those routers;
+  how to deploy on a host that stops the process after each response; what is
+  and is not supported for gRPC and Connect; and notes on response-header
+  logging, `http.TimeoutHandler`, Gin's redirects and panic recovery.
+
+### Changed
+
+- A failed request is not billed. When a handler panics before its response
+  starts, or returns an error that is answered as a `500` through `Handler` or
+  Fiber's error handler, the usage attached to the response is taken back and
+  an open stream meter is discarded, where both were recorded. A refusal and a
+  status the handler chose keep their usage.
+- The signature is proven from the headers before the request body is read.
+  A request without a valid signature is refused with its `401` whatever its
+  size, where one with a body over 10 MiB was answered `413`. A changed body
+  signed for another secret key is `unknown_key_id`, where it was
+  `body_hash_mismatch`. Fiber still buffers the body itself, before any
+  handler runs.
+
+### Fixed
+
+- A `WebhookStore` that panics no longer ends the process. A panic in `Claim` is
+  answered with `store_unavailable`, and one in `Settle` does not change the
+  answer.
+- A `WebhookStore` that fails or panics is logged at `Error`, with the delivery's
+  id, its event type and the error.
+- A configuration answer that cannot be read or is not a valid configuration,
+  such as a proxy's HTML page, no longer refuses requests while the cached
+  configuration is usable. Neither does a request whose own deadline ends while
+  it waits for a refresh.
+- `Ready` and request verification stop waiting for the configuration when
+  their context ends, without stopping a load other callers wait for.
+- A second `StreamMeter.End` stops waiting when its own context ends.
+- `backendtest` fails the test instead of panicking.
+- Warnings about one request carry `request_id` and `route_id`.
+- A request body that a handler in front of the middleware already read is
+  answered `400 raw_body_unavailable`. A request signed as having no body was
+  verified against the nothing that was left, so a body added on the way
+  passed. `ReadBody` returns this error for a body shorter than its declared
+  length.
+- `ReadBody` also returns `raw_body_unavailable` for a declared length with
+  `http.NoBody` or no body behind it: a handler in front replaced the body
+  after reading it.
+- Fiber: with `StreamRequestBody`, a body stream that a handler in front
+  already read is answered `400 raw_body_unavailable` when the request
+  declares its length. It was verified as an empty body.
+- A request whose body arrives after its signature window has closed is
+  answered `401 expired_signature`, though its headers arrived in time.
+- A request body cut short by an `http.MaxBytesReader` in front of the
+  middleware is answered `413 body_too_large`, not `401 body_hash_mismatch`.
+- Fiber: with `StreamRequestBody`, a body over the app's `BodyLimit` is
+  answered `413 body_too_large` in the SDK's shape, not `401`.
+- Gin and Fiber: mounting the middleware twice, or wrapping a Gin engine in
+  `Client.Middleware` as well, verifies a request once instead of refusing it.
+
 ## [0.4.2] - 2026-12-18
 
 - `Client.ReportBackgroundUsage` reports usage that no request caused, such as a
