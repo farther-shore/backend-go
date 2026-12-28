@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,7 +29,7 @@ type Context struct {
 	BodyHash string
 	// ReportURL is where usage for this request is reported once its response
 	// has started. The gateway signed it. Keep it with work that continues
-	// after the request, for [BackgroundUsage].
+	// after the request, for [BackgroundUsage] and [AnalyticsEvent].
 	ReportURL string
 	// EnvironmentEpoch is the version of the environment the request was made
 	// in. An environment deleted and created again has a different one.
@@ -191,6 +192,7 @@ type StreamMeter struct {
 	order    []string
 	dims     map[string]string
 	hasDims  bool
+	props    map[string]any
 	units    map[string]string
 	done     bool
 	finished chan struct{}
@@ -200,7 +202,8 @@ type StreamMeter struct {
 
 // Add accumulates usage. It returns a [*UsageError] when the usage is
 // malformed, when its Dims differ from usage added earlier, or when the meter
-// has already ended.
+// has already ended. Properties describe the whole stream: a later value
+// replaces an earlier one of the same name.
 func (m *StreamMeter) Add(usage Usage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -247,6 +250,19 @@ func (m *StreamMeter) Add(usage Usage) error {
 		}
 	}
 	m.units = units
+	if len(usage.Properties) > 0 {
+		if m.props == nil {
+			m.props = map[string]any{}
+		}
+		// Kept until the meter ends, which can be after the handler has
+		// returned: a copy of each name, and of each value that is text.
+		for name, value := range usage.Properties {
+			if plain, ok := plainValue(value); ok {
+				value = plain
+			}
+			m.props[strings.Clone(name)] = value
+		}
+	}
 	return nil
 }
 
@@ -271,10 +287,14 @@ func (m *StreamMeter) End(ctx context.Context) (ReportResult, error) {
 	m.finished = make(chan struct{})
 	usage := make([]Usage, 0, len(m.order)+1)
 	for _, meter := range m.order {
-		usage = append(usage, Usage{Meter: meter, Values: m.totals[meter], Dims: m.dims})
+		usage = append(usage, Usage{Meter: meter, Values: m.totals[meter], Dims: m.dims, Properties: m.props})
 	}
 	if m.units != nil {
-		usage = append(usage, Usage{UnitsConsumed: m.units})
+		units := Usage{UnitsConsumed: m.units}
+		if len(usage) == 0 {
+			units.Properties = m.props
+		}
+		usage = append(usage, units)
 	}
 	m.mu.Unlock()
 

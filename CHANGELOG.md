@@ -6,6 +6,63 @@ break the API, and every break is listed here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+- `Usage.Properties` takes up to three values that describe a measurement for
+  analytics: booleans, or text of up to 64 bytes on one line. They are never
+  rated and need no declaration. One that cannot be stored is left out with a
+  logged warning, and so are the properties of a report with no measurement.
+- Usage reported after the response has started names the request's customer,
+  route and plan, and when it was reported, so it appears in analytics like
+  usage reported before it, on the right day even when it is retried.
+- `Context.Track` records that something happened for the request's customer,
+  for analytics: `fsc.Track("report.exported", properties)`. Events are never
+  billed and need no declaration. An event keeps up to 8 properties (numbers,
+  bools and text of up to 64 bytes on one line). It returns nothing and never
+  fails the request: what cannot be recorded is left out with a logged warning.
+- The SDK sends a tracked event to Farther Shore in the background, on a call
+  of its own. Your response never waits for it, and nothing about the response
+  changes it: an event tracked by a handler that then fails, or after the
+  response has started, is sent all the same. The usage of a failed request is
+  not billed, as before.
+- An event that is not recorded is one logged warning that names it, whatever
+  the reason: `track("report.exported") was not recorded: <reason>`. That
+  covers a name or time that is not valid, a request that names no customer, a
+  refusal by the platform and a platform out of reach. A warning prints a
+  name of yours in quotes, on one line, and cut to its first 64 characters.
+- `Flush` and `Shutdown` wait for tracked events still being sent, and for the
+  warning of one that failed. On a host that freezes your code once it has
+  answered, defer a flush in the handler, so a handler that fails still
+  delivers what it tracked: `Flush` does not wait for the response, so it is
+  safe there.
+- `Client.Track` records an `AnalyticsEvent` that no request caused, for the
+  customer and report address saved from one of their requests. It never
+  fails the job either, and tries again while the platform is busy.
+- `WithDedupeKey` makes a repeat count once: the same name and key for the
+  same customer records an event once, and the same key for two customers
+  records two. An empty key is no key. With a dedupe key, also pass the time
+  it happened (`WithEventTime`), so a retry on a later day is not counted
+  again on that day.
+- A property whose type is defined over a string, a bool or a number, such as
+  `type Format string` or an int-based enum, is stored as its plain value, on
+  an event and in `Usage.Properties`. A `json.Number` is the number it spells.
+- `backendtest`: `Platform.Tracked` returns the events the platform received,
+  each with its customer and, when a request tracked it, the request. It lists
+  an event once per id, as the platform counts it. Flush the client first.
+
+### Fixed
+
+- Usage and events keep copies of the text they are given. Fiber lends the
+  strings of `c.Query` and `c.Params` only until the handler returns, so a
+  stream meter reported after it, or a tracked event, could carry the text of
+  the next request on the connection.
+
+### Changed
+
+- `Client.Flush(ctx)` waits for the usage being delivered when it is called,
+  and for none that starts later, so a handler can defer it without waiting on
+  other requests.
+
 ## [0.5.0] - 2026-12-27
 
 Farther Shore now signs requests and webhooks with platform signatures v2, and

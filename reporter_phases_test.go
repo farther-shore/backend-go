@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ type phaseSnapshot struct {
 	Phase                         string
 	Outcome                       string
 	Header                        bool
-	Usage, Events, Costs          int
+	Usage, Costs, EventsPosted    int
 	Token                         bool
 	Deliveries, DeliveryAnalytics int
 	Warnings                      []string
@@ -38,19 +39,39 @@ func (h *phaseSink) Set(headers map[string]string) bool {
 	return h.eventHeaders.Set(headers)
 }
 
+// carriedAnalytics counts the analytics a usage payload carries. An event
+// never travels with usage, so its count must always be zero.
+type carriedAnalytics struct {
+	Events []json.RawMessage `json:"events"`
+	Costs  []json.RawMessage `json:"costs"`
+}
+
 type phaseDriver struct {
 	c          *Context
 	h          *phaseSink
 	warnings   []string
 	deliveries int
-	delivered  []headerPayload
+	delivered  []carriedAnalytics
+	// eventCalls is the number of events on each call that posted events,
+	// and posted has one token for each call.
+	eventCalls []int
+	posted     chan struct{}
+	mu         sync.Mutex
 	release    chan struct{}
 	done       chan error
 }
 
 func newPhaseDriver() *phaseDriver {
 	d := &phaseDriver{h: &phaseSink{eventHeaders: eventHeaders{open: true}}, warnings: []string{}}
+	d.posted = make(chan struct{}, 64)
 	r := &reporter{secretKey: "secret", method: "POST", path: "/", response: d.h}
+	r.postEvents = func(_ context.Context, events []productEvent) error {
+		d.mu.Lock()
+		d.eventCalls = append(d.eventCalls, len(events))
+		d.mu.Unlock()
+		d.posted <- struct{}{}
+		return nil
+	}
 	r.onWarn = func(s string) {
 		if strings.Contains(s, "events") {
 			d.warnings = append(d.warnings, "events")
@@ -67,7 +88,7 @@ func newPhaseDriver() *phaseDriver {
 	return d
 }
 func (d *phaseDriver) RoundTrip(request *http.Request) (*http.Response, error) {
-	var payload headerPayload
+	var payload carriedAnalytics
 	if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 		return nil, err
 	}
@@ -81,7 +102,14 @@ func (d *phaseDriver) step(op string) phaseSnapshot {
 	usage := Usage{Meter: "calls", Values: map[string]int64{"count": 1}}
 	switch op {
 	case "track":
-		err = d.c.track("a", nil)
+		// The event is sent in the background: wait for its call.
+		if err = d.c.reporter.track("a", nil, trackOptions{}); err == nil {
+			select {
+			case <-d.posted:
+			case <-time.After(5 * time.Second):
+				err = errors.New("the event was not posted")
+			}
+		}
 	case "cost":
 		err = d.c.cost("a", smallCost())
 	case "headers_close":
@@ -130,13 +158,28 @@ func (d *phaseDriver) step(op string) phaseSnapshot {
 	if phase == "" {
 		phase = "open"
 	}
-	var p headerPayload
+	var p struct {
+		carriedAnalytics
+		Measurements []json.RawMessage `json:"measurements"`
+	}
 	_ = json.Unmarshal([]byte(d.h.headers[wire.HeaderMetering]), &p)
-	deliveryAnalytics := 0
+	// A header that carries events counts with the deliveries that do.
+	deliveryAnalytics := len(p.Events)
 	for _, payload := range d.delivered {
 		deliveryAnalytics += len(payload.Events) + len(payload.Costs)
 	}
-	return phaseSnapshot{phase, out, d.h.headers[wire.HeaderMetering] != "", len(p.Measurements), len(p.Events), len(p.Costs), d.h.headers[wire.HeaderMeteringToken] != "", d.deliveries, deliveryAnalytics, append([]string{}, d.warnings...)}
+	// One track is one call of one event.
+	eventsPosted := 0
+	d.mu.Lock()
+	for _, events := range d.eventCalls {
+		if events != 1 {
+			eventsPosted = -1
+			break
+		}
+		eventsPosted++
+	}
+	d.mu.Unlock()
+	return phaseSnapshot{phase, out, d.h.headers[wire.HeaderMetering] != "", len(p.Measurements), len(p.Costs), eventsPosted, d.h.headers[wire.HeaderMeteringToken] != "", d.deliveries, deliveryAnalytics, append([]string{}, d.warnings...)}
 }
 func (d *phaseDriver) cleanup() {
 	if d.done != nil {
@@ -162,6 +205,9 @@ func TestReporterPhaseVectors(t *testing.T) {
 	if err = json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
+	if len(v.Cases) == 0 {
+		t.Fatal("no shared cases")
+	}
 	for _, c := range v.Cases {
 		t.Run(c.Name, func(t *testing.T) {
 			d := newPhaseDriver()
@@ -178,8 +224,8 @@ func TestReporterPhaseVectors(t *testing.T) {
 // phaseModel independently tracks custody and the last committed aggregate.
 type phaseModel struct {
 	phaseSnapshot
-	closed, fail          bool
-	heldEvents, heldCosts int
+	closed, fail bool
+	heldCosts    int
 }
 
 func (m *phaseModel) step(op string) phaseSnapshot {
@@ -190,18 +236,17 @@ func (m *phaseModel) step(op string) phaseSnapshot {
 	case "finish":
 		m.closed = true
 		if !m.Header {
-			if m.heldEvents > 0 {
-				m.Warnings = append(m.Warnings, "events")
-			}
 			if m.heldCosts > 0 {
 				m.Warnings = append(m.Warnings, "costs")
 			}
-			m.heldEvents = 0
 			m.heldCosts = 0
 		}
 	case "stamp_failure_next":
 		m.fail = true
-	case "track", "cost":
+	case "track":
+		// An event goes on its own call, in every phase, and changes nothing else.
+		m.EventsPosted++
+	case "cost":
 		if m.closed || m.Phase == "post_stream_pending" || m.Phase == "finalized" {
 			m.Outcome = string(productEventErrorCodeInvalidBatch)
 			break
@@ -211,13 +256,8 @@ func (m *phaseModel) step(op string) phaseSnapshot {
 			m.Outcome = string(productEventErrorCodeInvalidBatch)
 			break
 		}
-		if op == "track" {
-			m.heldEvents++
-		} else {
-			m.heldCosts++
-		}
+		m.heldCosts++
 		if m.Phase == "stamped" {
-			m.Events = m.heldEvents
 			m.Costs = m.heldCosts
 		}
 	case "report_in_band", "report_after_close":
@@ -236,7 +276,6 @@ func (m *phaseModel) step(op string) phaseSnapshot {
 			m.Header = true
 			m.Token = true
 			m.Usage++
-			m.Events = m.heldEvents
 			m.Costs = m.heldCosts
 			break
 		}
@@ -280,7 +319,7 @@ func TestReporterSeededModel(t *testing.T) {
 
 func TestPhaseSnapshotCountsDeliveredAnalytics(t *testing.T) {
 	d := newPhaseDriver()
-	d.delivered = append(d.delivered, headerPayload{Events: []productEvent{{}}, Costs: []productCost{{}}})
+	d.delivered = append(d.delivered, carriedAnalytics{Events: []json.RawMessage{nil}, Costs: []json.RawMessage{nil}})
 	if got := d.step("post_stream_flush").DeliveryAnalytics; got != 2 {
 		t.Fatalf("delivery analytics = %d, want 2", got)
 	}

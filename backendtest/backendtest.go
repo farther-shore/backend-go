@@ -2,7 +2,7 @@
 //
 // A [Platform] stands in for Farther Shore: it serves the configuration the
 // SDK loads, signs requests and webhooks the way Farther Shore does, and
-// records the usage the backend reports. Each platform signs under a root key
+// records the usage the backend reports and the events it tracks. Each platform signs under a root key
 // of its own, which only the clients it creates trust.
 //
 //	func TestCreateWidget(t *testing.T) {
@@ -52,6 +52,7 @@ const (
 	platformCodeSignatureMismatch    = "signature_mismatch"
 	platformCodeUnavailable          = "unavailable"
 	platformCodeInvalidMeteringEvent = "invalid_metering_event"
+	platformCodeReportInvalid        = "report_invalid"
 	platformCodeInvalidTarget        = "ENVIRONMENT_NOT_FOUND"
 
 	// keyKindTest is the kind of the secret key the fake platform accepts.
@@ -82,6 +83,8 @@ type Platform struct {
 	fail       int
 	delay      time.Duration
 	reported   map[string]string
+	tracked    []TrackedEvent
+	trackedIDs map[string]bool
 }
 
 // Report is usage the backend delivered after a response had started.
@@ -176,7 +179,8 @@ func (p *Platform) Reports() []Report {
 	return append([]Report(nil), p.reports...)
 }
 
-// DelayReports makes every usage delivery take at least d to be answered.
+// DelayReports makes every delivery of usage, or of tracked events, take at
+// least d to be answered.
 func (p *Platform) DelayReports(d time.Duration) {
 	p.mu.Lock()
 	p.delay = d
@@ -210,7 +214,8 @@ func (p *Platform) Bootstraps() int {
 	return p.bootstraps
 }
 
-// FailNextReports makes the next n usage deliveries fail with HTTP 503.
+// FailNextReports makes the next n deliveries of usage, or of tracked events,
+// fail with HTTP 503.
 func (p *Platform) FailNextReports(n int) {
 	p.mu.Lock()
 	p.fail = n

@@ -9,8 +9,7 @@ import (
 func TestAnalyticsLimitsMatchVocabulary(t *testing.T) {
 	got := map[string]map[string]int{
 		"productEvents": {
-			"inBandCount":         productEventInBandCount,
-			"inBandBytes":         productEventInBandBytes,
+			"reportCount":         productEventReportCount,
 			"batchCount":          productEventBatchCount,
 			"batchBytes":          productEventBatchBytes,
 			"nameChars":           productEventNameChars,

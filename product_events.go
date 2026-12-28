@@ -212,6 +212,7 @@ func encodeEventID(b []byte) string {
 }
 
 // deriveProductEventID derives the same stable retry identifier in every SDK.
+// A tracked event passes its customer's key: see eventFactory.customerKey.
 func deriveProductEventID(name, dedupeKey string) (string, error) {
 	if err := validEventName(name); err != nil {
 		return "", err
@@ -220,12 +221,27 @@ func deriveProductEventID(name, dedupeKey string) (string, error) {
 }
 
 type eventFactory struct {
-	last   int64
-	random [10]byte
+	// customer is whose the dedupe keys are: the subscriber id of the request
+	// that tracks, or the one given to [Client.Track]. Nil in a factory that
+	// tracks for no one customer, which uses each key as given.
+	customer *string
+	last     int64
+	random   [10]byte
+}
+
+// customerKey is the key an event's id is derived from. A dedupe key is the
+// customer's own, so the same key for two customers names two events: the
+// customer's subscriber id, a line feed and the key.
+func (f *eventFactory) customerKey(dedupeKey string) string {
+	if f.customer == nil {
+		return dedupeKey
+	}
+	return *f.customer + "\n" + dedupeKey
 }
 
 func (f *eventFactory) create(name string, props eventProps, opts trackOptions) (productEvent, error) {
-	e := productEvent{Name: name}
+	// The event is sent after this call, so it keeps a copy of its name.
+	e := productEvent{Name: strings.Clone(name)}
 	if err := validEventName(name); err != nil {
 		return e, err
 	}
@@ -245,8 +261,9 @@ func (f *eventFactory) create(name string, props eventProps, opts trackOptions) 
 		at := *opts.At
 		e.At = &at
 	}
-	if opts.DedupeKey != nil {
-		id, err := deriveProductEventID(name, *opts.DedupeKey)
+	// An empty key is no key: the event gets an id of its own.
+	if opts.DedupeKey != nil && *opts.DedupeKey != "" {
+		id, err := deriveProductEventID(name, f.customerKey(*opts.DedupeKey))
 		e.ID = id
 		return e, err
 	}
@@ -279,52 +296,22 @@ func (f *eventFactory) create(name string, props eventProps, opts trackOptions) 
 	return e, nil
 }
 
-// track records analytics in the signed response headers. track never bills;
-// use Report for metering. Call before the response starts, on the handler goroutine.
-// Events wait for in-band usage; unsent events produce one logger warning on completion.
-func (c *Context) track(name string, props eventProps, options ...trackOptions) error {
-	if c == nil || c.reporter == nil {
-		return eventError(productEventErrorCodeInvalidBatch, "Track requires a verified request context.")
-	}
-	if len(options) > 1 {
-		return eventError(productEventErrorCodeInvalidBatch, "Pass at most one TrackOptions value.")
-	}
-	var opts trackOptions
-	if len(options) == 1 {
-		opts = options[0]
-	}
-	r := c.reporter
+// track validates an event and starts its own call to the platform. Nothing
+// about the response changes what becomes of the event. It refuses an event
+// that cannot be recorded with an error; [Context.Track] warns and drops over
+// it.
+func (r *reporter) track(name string, props eventProps, opts trackOptions) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	e, err := r.eventFactory.create(name, props, opts)
+	r.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	next := append(append([]productEvent{}, r.events...), e)
-	if len(next) > productEventInBandCount {
-		return eventError(productEventErrorCodeTooManyEvents, "At most 20 events fit in a response; send a separate signed batch.")
+	// An event is about a customer.
+	if customer := r.eventFactory.customer; customer != nil && *customer == "" {
+		return eventError(productEventErrorCodeMissingCustomer, warningNoCustomer)
 	}
-	b, err := eventJSON(next)
-	if err != nil {
-		return err
-	}
-	if len(b) > productEventInBandBytes {
-		return eventError(productEventErrorCodeEventsTooLarge, "Response events exceed 8192 UTF-8 bytes; send a separate signed batch.")
-	}
-	if r.response == nil || !r.response.Open() || r.phase == phasePostStreamPending || r.phase == phaseFinalized {
-		return eventError(productEventErrorCodeInvalidBatch, "Use SignProductEvents and SendProductEvents for responses without in-band usage.")
-	}
-	if r.phase == phaseOpen {
-		r.events = next
-		return nil
-	}
-	previous := r.events
-	r.events = next
-	ok, err := r.stamp(nil, nil)
-	if !ok || err != nil {
-		r.events = previous
-		return eventError(productEventErrorCodeInvalidBatch, "Track before response headers start; use SignProductEvents and SendProductEvents for later work.")
-	}
+	r.sendEvent(e)
 	return nil
 }
 

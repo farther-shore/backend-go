@@ -72,7 +72,7 @@ func TestProductCostConformance(t *testing.T) {
 			case "inBand":
 				err = validateCostsEnvelope(c.Input)
 			case "batch":
-				err = validateEventsEnvelope(c.Input, true)
+				err = validateEventsBatch(c.Input)
 			case "response":
 				err = validateEventsResponse(c.Input)
 			default:
@@ -153,14 +153,11 @@ func TestProductCostConformance(t *testing.T) {
 	}
 }
 
-func TestPendingCostsRideLaterUsageWithEvents(t *testing.T) {
+func TestPendingCostsRideLaterUsage(t *testing.T) {
 	c, h := custodyContext()
 	warnings := 0
 	c.reporter.onWarn = func(string) { warnings++ }
 	if err := c.cost("a", smallCost()); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.track("a", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.headers) != 0 {
@@ -172,15 +169,12 @@ func TestPendingCostsRideLaterUsageWithEvents(t *testing.T) {
 	if err := c.cost("a", costOptions{Amount: ptr("0"), Currency: ptr("USD")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.track("b", nil); err != nil {
-		t.Fatal(err)
-	}
 	var p headerPayload
 	raw := h.headers[wire.HeaderMetering]
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Costs) != 2 || len(p.Events) != 2 || len(p.Measurements) != 1 || p.CostsVersion != 1 || p.EventsVersion != 1 {
+	if len(p.Costs) != 2 || len(p.Measurements) != 1 || p.CostsVersion != 1 {
 		t.Fatalf("%+v", p)
 	}
 	if wire.HMAC([]byte(raw), "test-secret") != h.headers[wire.HeaderMeteringSignature] {

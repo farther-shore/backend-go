@@ -182,12 +182,20 @@ func (p *Platform) receiveReport(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusServiceUnavailable, platformCodeUnavailable)
 		return
 	}
+	if isEventsReport(body) {
+		p.receiveEvents(w, body)
+		return
+	}
 	// The platform's schema is strict: an unknown field is refused.
 	var event struct {
 		RequestID           string            `json:"requestId"`
 		SubscriptionID      string            `json:"subscriptionId"`
 		Nonce               string            `json:"nonce"`
 		Meters              map[string]int64  `json:"meters"`
+		SubscriberID        string            `json:"subscriberId"`
+		RouteID             string            `json:"routeId"`
+		CompiledPlanID      string            `json:"compiledPlanId"`
+		OccurredAt          string            `json:"occurredAt"`
 		UnitsConsumed       map[string]string `json:"unitsConsumed"`
 		MeasurementsVersion int               `json:"measurementsVersion"`
 		Measurements        []struct {

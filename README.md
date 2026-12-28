@@ -250,6 +250,12 @@ it went:
   ends, then returns a `*backend.ReportError` that wraps `ctx.Err()`. The
   delivery itself goes on: a caller that disconnects is still billed.
 
+To break usage down in analytics by something you do not price by, add
+`Properties: map[string]any{"region": "eu", "cached": true}`. Properties are
+booleans or text of up to 64 bytes on one line, up to 3 on a measurement, and
+need no declaration. They need a `Meter` and `Values`: a report of units only
+is still counted, but leaves its properties out with a logged warning.
+
 A request reports through exactly one of the two, so pass everything a request
 used to a single `Report` call, or use the stream meter. An error means the
 usage is not known to be recorded: a `*backend.UsageError` means it was
@@ -325,7 +331,7 @@ sandbox.ReportURL = fsc.ReportURL
 
 ```go
 minute := time.Now().Truncate(time.Minute)
-result, err := client.ReportBackgroundUsage(ctx, backend.BackgroundUsage{
+result, err := fs.ReportBackgroundUsage(ctx, backend.BackgroundUsage{
 	Source:       "sandbox_compute",
 	SubscriberID: sandbox.SubscriberID,
 	ReportURL:    sandbox.ReportURL,
@@ -351,6 +357,86 @@ answered, so report often. Report within 7 days of `OccurredAt`; the same
 `EventID` counts once. When a `*ReportError` has `Status` 0, 429 or 5xx, send
 the report again. Any other status is a refusal: keep the report and fix its
 cause first.
+
+### Analytics events
+
+Usage is what you bill. An event is anything else worth counting: an export, a
+search, a failed import. Track it from a handler and chart it later. Events are
+never billed and need no declaration in your business.
+
+```go
+fsc.Track("report.exported", map[string]any{"format": "pdf", "pages": 12})
+```
+
+A name is lowercase words joined by dots. The properties describe the event:
+up to 8 values, each a number, a boolean or up to 64 bytes of text on one
+line, under names of lowercase letters, digits and `_`. A value of a type of
+your own, such as `type Format string`, is stored as its plain value. Group
+and filter by text; sum numbers.
+
+`Track` can never break a request. It returns nothing and never panics: an
+event or a property that cannot be recorded is left out, and a warning in your
+logs says which and why. There are two:
+
+```text
+track("report.exported") was not recorded: <reason>
+track("report.exported") left out what analytics cannot store: properties <names>. …
+```
+
+The first is every reason an event is lost: a name or time that is not valid,
+a request that names no customer, a refusal by Farther Shore, or Farther Shore
+out of reach.
+
+The SDK sends the event to Farther Shore in the background. Your response
+never waits for it, and nothing about the response changes it: an event
+tracked by a handler that then fails, or after the response has started, is
+sent all the same. `fs.Flush` waits for the events being sent when it is
+called, and `fs.Shutdown` until none is left; the warning of one that failed
+is logged by then. On a host that freezes your code once it has answered,
+defer a flush in the handler: see
+[Functions and per-request hosts](#functions-and-per-request-hosts).
+
+An event is recorded for the customer who made the request. A request that
+names no customer records none.
+
+Work with no request behind it, such as a nightly job, tracks with
+`fs.Track`, the customer and the report address you saved, as background
+usage does. Both are required: an event without them is dropped with a
+warning.
+
+```go
+fs.Track(ctx, backend.AnalyticsEvent{
+	SubscriberID: job.SubscriberID, // fsc.SignedContext.SubscriberID
+	ReportURL:    job.ReportURL,    // fsc.ReportURL
+	Name:         "export.finished",
+	Properties:   map[string]any{"format": "csv", "rows": 1200},
+	At:           job.FinishedAt,
+	DedupeKey:    job.ID, // a retried job records the event once
+})
+```
+
+`At` is when the event happened. Left out, the event is recorded at the time
+it arrives. A dedupe key is the same on every retry: the same name and key for
+the same customer records it once. With a dedupe key, also pass the time it happened, so a retry on a later
+day is not counted again on that day. In a request, pass
+`backend.WithEventTime(at)` and `backend.WithDedupeKey(key)` to `Track`:
+
+```go
+fsc.Track("export.finished", map[string]any{"rows": 1200},
+	backend.WithEventTime(finishedAt), backend.WithDedupeKey(exportID))
+```
+
+Only events from production are kept: a preview's events are discarded without
+a warning. An event appears in analytics about a minute after it is tracked:
+
+```sh
+farthershore analytics catalog fields my-business
+farthershore analytics query my-business --metric "event_count(name=report.exported)" --by property.format --grain none --last 7d
+```
+
+The first command lists every event and property you sent, each with a query
+that charts it. A breakdown or filter by a property hides groups with fewer
+than five customers.
 
 ## Webhooks
 
@@ -840,6 +926,19 @@ func TestCreateWidget(t *testing.T) {
   response. `platform.Reports()` returns usage delivered after the response;
   `platform.FailNextReports(n)` and `platform.DelayReports(d)` inject failures
   and latency into that delivery.
+- **Events.** Flush the client, then read the fake platform's tracked events.
+  Each names its customer and, when a request tracked it, the request:
+
+  ```go
+  if err := fs.Flush(context.Background()); err != nil {
+  	t.Fatal(err)
+  }
+  events := platform.Tracked()
+  if len(events) != 1 || events[0].Name != "report.exported" || events[0].SubscriberID != "org_1" {
+  	t.Errorf("tracked = %+v", events)
+  }
+  ```
+
 - **Webhooks.** `platform.Webhook(backend.WebhookEventTypeSubscriptionCanceled, data)`
   returns a signed delivery to serve through your router, with options such as
   `backendtest.WebhookID(id)` to model a redelivery and
@@ -900,8 +999,8 @@ time. Two things are per process unless you share them:
   startup. `fs.IsReady()` is true once the configuration has loaded. Until
   then the replica refuses every request.
 - Shutdown: stop the HTTP server first (`server.Shutdown(ctx)`), then call
-  `fs.Shutdown(ctx)`, which waits for usage still being delivered. Give the
-  process a termination grace period longer than that.
+  `fs.Shutdown(ctx)`, which waits for usage and tracked events still being
+  delivered. Give the process a termination grace period longer than that.
 - `backend.WithInstanceID` names the replica in the health status it reports;
   a pod or host name is a good value.
 
@@ -923,18 +1022,24 @@ being served. Nothing may be left running in the background there.
 
 - **`fsc.Report` after the response has started** already waits for the
   delivery; give it a context that outlives the caller in the same way.
-- **Anything else still being delivered** (a meter the handler left open, a
-  report made from a goroutine) is waited for by `fs.Flush`. Call it as the
-  last step before the handler returns. It leaves the client open for the
-  next request, unlike `Shutdown`, and returns the context's error if the
-  deadline comes first:
+- **A tracked event** is sent in the background, which such a host cuts off.
+  Flush before the handler returns, as below.
+- **Anything else still being delivered**, such as a report made from a
+  goroutine, is waited for by `fs.Flush` too. Defer it as the handler's first
+  step, so a handler that fails still delivers what it tracked. It waits for
+  what is being delivered when it is called, and never for what another
+  request sends later. It does not wait for the response, so it is safe inside
+  a handler. It leaves the client open for the next request, unlike
+  `Shutdown`, and returns the context's error if the deadline comes first:
 
   ```go
-  ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-  defer cancel()
-  if err := fs.Flush(ctx); err != nil {
-  	log.Printf("usage still being delivered: %v", err)
-  }
+  defer func() {
+  	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+  	defer cancel()
+  	if err := fs.Flush(ctx); err != nil {
+  		log.Printf("usage or events still being delivered: %v", err)
+  	}
+  }()
   ```
 
 - **Replay protection** is per process, so share a nonce store as described

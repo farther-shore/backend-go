@@ -9,7 +9,8 @@
 // Create one [Client] with [New] and wrap the router with
 // [Client.Middleware]. Handlers read the verified request with
 // [FromContext], or are wrapped with [Client.Handler] to receive it
-// directly. [Context.Report] records usage.
+// directly. [Context.Report] records usage, and [Context.Track] records an
+// analytics event, which is never billed.
 //
 // Verification cannot be turned off. A request that did not come through the
 // gateway never reaches a handler.

@@ -257,7 +257,7 @@ func TestAutomaticFinishWarnings(t *testing.T) {
 				}
 			}
 			c.finish(verified, false)
-			if err := c.pending.wait(context.Background()); err != nil {
+			if err := c.Flush(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if code != "" {

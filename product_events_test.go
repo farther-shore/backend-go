@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,7 +79,7 @@ func TestProductEventConformance(t *testing.T) {
 					t.Fatal(err)
 				}
 				target := value
-				if v.Schema == "inBand" {
+				if v.Schema == "report" {
 					target = value.(map[string]any)["events"]
 				}
 				b, err := eventJSON(target)
@@ -89,10 +91,15 @@ func TestProductEventConformance(t *testing.T) {
 					t.Fatalf("bytes %d, want %d", compact.Len(), v.ExpectedBytes)
 				}
 			}
-			if v.Schema == "response" {
+			switch v.Schema {
+			case "report":
+				err = validateReportedEvents(v.Input)
+			case "batch":
+				err = validateEventsBatch(v.Input)
+			case "response":
 				err = validateEventsResponse(v.Input)
-			} else {
-				err = validateEventsEnvelope(v.Input, v.Schema == "batch")
+			default:
+				t.Fatalf("unknown schema %q", v.Schema)
 			}
 			if (err == nil) != v.Valid {
 				t.Fatalf("valid=%v: %v", v.Valid, err)
@@ -169,10 +176,57 @@ func (h *eventHeaders) Set(headers map[string]string) bool {
 	return true
 }
 func eventContext() (*Context, *eventHeaders) {
-	h := &eventHeaders{open: true}
-	c := &Context{reporter: &reporter{secretKey: "test-secret", method: "POST", path: "/東京", response: h}}
+	c, h, _ := recordingContext("/東京")
 	_, _ = c.Report(context.Background(), Usage{Meter: "calls", Values: map[string]int64{"count": 1}})
 	return c, h
+}
+func custodyContext() (*Context, *eventHeaders) {
+	c, h, _ := recordingContext("/")
+	return c, h
+}
+
+// eventRecorder is the event sender of a reporter built by hand: it keeps the
+// events of each call.
+type eventRecorder struct {
+	mu      sync.Mutex
+	calls   [][]productEvent
+	sending sync.WaitGroup
+}
+
+func (e *eventRecorder) spawn(run func() func()) {
+	e.sending.Add(1)
+	go func() {
+		defer e.sending.Done()
+		if warn := run(); warn != nil {
+			warn()
+		}
+	}()
+}
+
+func (e *eventRecorder) post(_ context.Context, events []productEvent) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls = append(e.calls, events)
+	return nil
+}
+
+// sent waits for the calls in flight and returns the events of each.
+func (e *eventRecorder) sent() [][]productEvent {
+	e.sending.Wait()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.calls)
+}
+
+// recordingContext is a request built by hand, with open response headers
+// and a sender that records the events it is given.
+func recordingContext(path string) (*Context, *eventHeaders, *eventRecorder) {
+	h, posted := &eventHeaders{open: true}, &eventRecorder{}
+	c := &Context{client: &Client{}, reporter: &reporter{
+		secretKey: "test-secret", method: "POST", path: path, response: h,
+		postEvents: posted.post, spawn: posted.spawn,
+	}}
+	return c, h, posted
 }
 func requireEventCode(t *testing.T, err error, code productEventErrorCode) {
 	t.Helper()
@@ -181,73 +235,73 @@ func requireEventCode(t *testing.T, err error, code productEventErrorCode) {
 		t.Fatalf("want %s, got %v", code, err)
 	}
 }
-func TestTrackAccumulatesWithReport(t *testing.T) {
-	c, h := custodyContext()
+
+// Every tracked event goes on a call of its own, as it was when it was
+// tracked, whatever the response has done: nothing is kept for the response,
+// and its usage header never carries an event.
+func TestEachTrackedEventIsPostedOnItsOwnCall(t *testing.T) {
+	c, h, posted := recordingContext("/")
 	props := eventProps{"label": "é😀"}
 	at := int64(0)
-	key := ""
-	if err := c.track("report.exported", props, trackOptions{At: &at, DedupeKey: &key}); err != nil {
-		t.Fatal(err)
+	track := func(props eventProps, opts trackOptions) {
+		t.Helper()
+		if err := c.reporter.track("report.exported", props, opts); err != nil {
+			t.Fatal(err)
+		}
 	}
+	track(props, trackOptions{At: &at})
 	props["label"] = "changed"
 	if _, err := c.Report(context.Background(), Usage{Meter: "calls", Values: map[string]int64{"count": 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.track("report.exported", nil); err != nil {
-		t.Fatal(err)
+	track(nil, trackOptions{})
+	h.open = false
+	track(nil, trackOptions{})
+	c.Finish()
+	track(nil, trackOptions{})
+	c.Abandon()
+	// No count of events is too many for one request.
+	for range productEventReportCount + 1 {
+		track(nil, trackOptions{})
+	}
+
+	calls := posted.sent()
+	ids := map[string]bool{}
+	for _, events := range calls {
+		if len(events) != 1 {
+			t.Fatalf("a call carried %d events, want one", len(events))
+		}
+		ids[events[0].ID] = true
+	}
+	if want := 4 + productEventReportCount + 1; len(calls) != want || len(ids) != want {
+		t.Fatalf("%d calls with %d ids, want %d of each", len(calls), len(ids), want)
+	}
+	first := slices.IndexFunc(calls, func(events []productEvent) bool { return events[0].At != nil })
+	if first < 0 || *calls[first][0].At != 0 || calls[first][0].Properties["label"] != "é😀" {
+		t.Errorf("the first event was not posted as tracked: %+v", calls)
 	}
 	raw := h.headers[wire.HeaderMetering]
-	for _, b := range []byte(raw) {
-		if b > 126 {
-			t.Fatal("non ASCII")
-		}
-	}
 	var payload headerPayload
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if len(payload.Events) != 2 || len(payload.Measurements) != 1 || payload.Events[0].Properties["label"] != "é😀" || payload.Events[0].At == nil || *payload.Events[0].At != 0 {
-		t.Fatalf("payload %+v", payload)
+	if len(payload.Measurements) != 1 || strings.Contains(raw, "events") {
+		t.Errorf("the usage header is %s, want one measurement and no events", raw)
 	}
-	if wire.HMAC([]byte(raw), "test-secret") != h.headers[wire.HeaderMeteringSignature] {
-		t.Fatal("signature mismatch")
-	}
-	h.open = false
-	requireEventCode(t, c.track("a", nil), productEventErrorCodeInvalidBatch)
-	if len(c.reporter.events) != 2 {
-		t.Fatal("failed track changed state")
-	}
-	requireEventCode(t, (&Context{}).track("a", nil), productEventErrorCodeInvalidBatch)
 }
-func TestTrackLimitsAndTypedErrors(t *testing.T) {
-	c, h := eventContext()
-	for i := 0; i < productEventInBandCount; i++ {
-		if err := c.track("a", nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	before := h.headers[wire.HeaderMetering]
-	requireEventCode(t, c.track("a", nil), productEventErrorCodeTooManyEvents)
-	if h.headers[wire.HeaderMetering] != before {
-		t.Fatal("refused event changed header")
-	}
-	requireEventCode(t, c.track("A", nil), productEventErrorCodeInvalidEventName)
+
+// An event that cannot be recorded is refused with a typed error and no call.
+func TestTrackRefusesWhatCannotBeRecorded(t *testing.T) {
+	c, _, posted := recordingContext("/")
+	requireEventCode(t, c.reporter.track("A", nil, trackOptions{}), productEventErrorCodeInvalidEventName)
 	for _, p := range []eventProps{{"x": nil}, {"x": []string{}}, {"x": strings.Repeat("😀", 129)}, {strings.Repeat("😀", 65): true}} {
 		requireEventCode(t, validProps(p), productEventErrorCodeInvalidEventProperty)
+		requireEventCode(t, c.reporter.track("a", p, trackOptions{}), productEventErrorCodeInvalidEventProperty)
 	}
 	negative := int64(-1)
-	requireEventCode(t, c.track("a", nil, trackOptions{At: &negative}), productEventErrorCodeInvalidEventTime)
-	c, _ = eventContext()
-	p := eventProps{}
-	for i := 0; i < 7; i++ {
-		p[string(rune('a'+i))] = strings.Repeat("x", 256)
-	}
-	for {
-		err := c.track("a", p)
-		if err != nil {
-			requireEventCode(t, err, productEventErrorCodeEventsTooLarge)
-			break
-		}
+	requireEventCode(t, c.reporter.track("a", nil, trackOptions{At: &negative}), productEventErrorCodeInvalidEventTime)
+	if calls := posted.sent(); len(calls) != 0 {
+		t.Errorf("a refused event was posted: %+v", calls)
 	}
 }
 func TestProductEventULIDs(t *testing.T) {
@@ -381,52 +435,23 @@ func TestProductNumberSerialization(t *testing.T) {
 			t.Fatalf("native integer %s want %s: %v", b, v.expected, err)
 		}
 	}
-	c, h := eventContext()
-	if err := c.track("a", eventProps{"n": math.Copysign(0, -1), "f": float32(0.1)}); err != nil {
+	c, _, posted := recordingContext("/")
+	if err := c.reporter.track("a", eventProps{"n": math.Copysign(0, -1), "f": float32(0.1)}, trackOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(h.headers[wire.HeaderMetering], `"f":0.10000000149011612`) {
+	sent, err := eventJSON(posted.sent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sent), `"f":0.10000000149011612`) {
 		t.Fatal("float32 not promoted to binary64")
 	}
-	if !strings.Contains(h.headers[wire.HeaderMetering], `"n":0`) {
-		t.Fatal("header numbers not normalized")
+	if !strings.Contains(string(sent), `"n":0`) {
+		t.Fatal("event numbers not normalized")
 	}
 	batch, err := signProductEvents([]productEventInput{{Name: "a", Customer: "sub", Properties: eventProps{"n": uint64(18446744073709551615)}}}, signProductEventsOptions{SecretKey: "s"})
 	if err != nil || !strings.Contains(batch.Body, `"n":18446744073709552000`) {
 		t.Fatalf("batch numbers not normalized: %s %v", batch.Body, err)
-	}
-}
-
-func TestTrackStampFailurePreservesAnalyticsAndUsage(t *testing.T) {
-	for _, mode := range []string{"closed", "missing-response", "missing-signing-secret"} {
-		t.Run(mode, func(t *testing.T) {
-			c, h := eventContext()
-			if err := c.track("a", eventProps{"n": 1}); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.cost("inference.tokens", smallCost()); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := c.Report(context.Background(), Usage{Meter: "calls", Values: map[string]int64{"count": 1}}); err != nil {
-				t.Fatal(err)
-			}
-			before := h.headers[wire.HeaderMetering]
-			events := append([]productEvent{}, c.reporter.events...)
-			costs := append([]productCost{}, c.reporter.costs...)
-			usage := append([]measurement{}, c.reporter.stamped...)
-			switch mode {
-			case "closed":
-				h.open = false
-			case "missing-response":
-				c.reporter.response = nil
-			case "missing-signing-secret":
-				c.reporter.secretKey = ""
-			}
-			requireEventCode(t, c.track("b", nil), productEventErrorCodeInvalidBatch)
-			if !reflect.DeepEqual(events, c.reporter.events) || !reflect.DeepEqual(costs, c.reporter.costs) || !reflect.DeepEqual(usage, c.reporter.stamped) || before != h.headers[wire.HeaderMetering] {
-				t.Fatal("failed stamp changed existing analytics or usage")
-			}
-		})
 	}
 }
 
@@ -500,4 +525,28 @@ func TestExactBodyIntegerFields(t *testing.T) {
 			})
 		}
 	}
+}
+
+// validateReportedEvents checks the events of one events report, its version
+// and 1 to productEventReportCount events, under the rules the SDK ships for
+// an event. The SDK builds every report itself and never reads one, so only
+// the shared "report" cases call it.
+func validateReportedEvents(body []byte) error {
+	envelope, err := eventsEnvelope(body)
+	if err != nil {
+		return err
+	}
+	for k := range envelope {
+		if k != "eventsVersion" && k != "events" {
+			return eventError(productEventErrorCodeInvalidBatch, "Use only documented envelope fields.")
+		}
+	}
+	events, err := versionedEvents(envelope)
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 {
+		return eventError(productEventErrorCodeInvalidBatch, "Supply at least one event.")
+	}
+	return validateEvents(events, productEventReportCount, false)
 }

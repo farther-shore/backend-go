@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/farther-shore/backend-go/internal/wire"
@@ -219,76 +218,46 @@ func (c *Client) Ready(ctx context.Context) error {
 // replica that is not ready refuses every request.
 func (c *Client) IsReady() bool { return c.bootstrap.hasCache() }
 
-// Shutdown waits for usage still being delivered, then tells the platform
-// this process is stopping. Call it after the HTTP server has shut down. It
-// returns ctx's error if ctx ends first.
+// Shutdown waits for usage and analytics events still being delivered, then
+// tells the platform this process is stopping. Call it after the HTTP server
+// has shut down. It returns ctx's error if ctx ends first.
 func (c *Client) Shutdown(ctx context.Context) error {
-	if err := c.pending.wait(ctx); err != nil {
-		return err
+	// A delivery can start while this waits, so wait until none is left.
+	for {
+		waited, err := c.pending.wait(ctx)
+		if err != nil {
+			return err
+		}
+		if waited == 0 {
+			break
+		}
 	}
 	c.reportHealth(ctx, wire.HealthStopping)
 	return nil
 }
 
-// Flush waits for usage still being delivered and leaves the client open,
-// so it can be called after every request. Use it on a host that stops the
-// process once a response is sent, as the last step before returning. It
-// returns ctx's error if ctx ends first; the deliveries carry on regardless.
-func (c *Client) Flush(ctx context.Context) error { return c.pending.wait(ctx) }
+// Flush waits for the usage and analytics events being delivered when it is
+// called, and for none that start later, so a handler never waits for what
+// another request sends. It leaves the client open, so it can be called after
+// every request. Use it on a host that freezes or stops the process once a
+// response is sent, as the last step before returning: it does not wait for
+// the response, so it is safe inside a handler. It returns ctx's error if ctx
+// ends first; the deliveries carry on regardless.
+func (c *Client) Flush(ctx context.Context) error {
+	_, err := c.pending.wait(ctx)
+	return err
+}
 
 // spawnDelivery registers work synchronously, including its batching window.
 func (c *Client) spawnDelivery(run func() func()) {
-	c.pending.begin()
+	end := c.pending.begin()
 	go func() {
 		warn := run()
-		c.pending.end()
+		end()
 		if warn != nil {
 			warn()
 		}
 	}()
-}
-
-// deliveries counts usage deliveries in flight, so Shutdown can wait for
-// them. A sync.WaitGroup cannot be used: deliveries start at any time,
-// including while Shutdown is waiting.
-type deliveries struct {
-	mu     sync.Mutex
-	active int
-	idle   chan struct{}
-}
-
-func (d *deliveries) begin() {
-	d.mu.Lock()
-	if d.active == 0 {
-		d.idle = make(chan struct{})
-	}
-	d.active++
-	d.mu.Unlock()
-}
-
-func (d *deliveries) end() {
-	d.mu.Lock()
-	d.active--
-	if d.active == 0 {
-		close(d.idle)
-	}
-	d.mu.Unlock()
-}
-
-func (d *deliveries) wait(ctx context.Context) error {
-	for {
-		d.mu.Lock()
-		active, idle := d.active, d.idle
-		d.mu.Unlock()
-		if active == 0 {
-			return nil
-		}
-		select {
-		case <-idle:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 }
 
 func (c *Client) reportHealth(ctx context.Context, status string) {
@@ -406,23 +375,38 @@ func (c *Client) VerifyRequest(ctx context.Context, req Request) (*Context, erro
 		return nil, err
 	}
 	verified.client = c
-	verified.reporter = &reporter{
-		spawn:     c.spawnDelivery,
-		onWarn:    func(message string) { c.warnRequest(verified, message) },
-		secretKey: c.secretKey,
-		method:    req.Method,
-		path:      req.Path,
-		response:  req.Response,
-		deliver: func(ctx context.Context, measurements []measurement, units map[string]string) error {
-			return c.deliverPostStream(ctx, verified, measurements, units)
-		},
-	}
+	verified.reporter = c.reporterFor(verified, req.Method, req.Path, req.Response)
 	metering := config.Metering
 	if metering.hasPostStreamRouteIDs && !slices.Contains(metering.PostStreamRouteIDs, verified.RouteID) {
 		verified.streamWarning = "this route does not declare post-stream billing, so usage reported after the " +
 			"response starts is not recorded; add postStream: true to the route's metering"
 	}
 	return verified, nil
+}
+
+// reporterFor returns the reporter of a verified request: what carries its
+// usage and its tracked events to the platform.
+func (c *Client) reporterFor(verified *Context, method, path string, response ResponseHeaders) *reporter {
+	// Empty when the request names no customer: it then records no event.
+	subscriberID := ""
+	if verified.SignedContext != nil {
+		subscriberID = verified.SignedContext.SubscriberID
+	}
+	return &reporter{
+		spawn:        c.spawnDelivery,
+		eventFactory: eventFactory{customer: &subscriberID},
+		onWarn:       func(message string) { c.warnRequest(verified, message) },
+		secretKey:    c.secretKey,
+		method:       method,
+		path:         path,
+		response:     response,
+		deliver: func(ctx context.Context, measurements []measurement, units map[string]string) error {
+			return c.deliverPostStream(ctx, verified, measurements, units)
+		},
+		postEvents: func(ctx context.Context, events []productEvent) error {
+			return c.sendRequestEvents(ctx, verified, subscriberID, events)
+		},
+	}
 }
 
 // warnRequest logs a warning about one verified request.
@@ -504,24 +488,34 @@ func (c *Client) finish(verified *Context, headersOpen bool) {
 		}
 		return
 	}
-	c.pending.begin()
+	delivered := c.pending.begin()
 	// The request has ended, so its context is gone; the delivery gets its own.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), finishDeadline)
 		defer cancel()
 		warn := end(ctx)
-		c.pending.end()
+		delivered()
 		if warn != nil {
 			warn()
 		}
 	}()
 }
 
+// postStreamEvent is the body of usage reported after the response started.
+// Field order is part of the documented format.
 type postStreamEvent struct {
-	RequestID           string            `json:"requestId"`
-	SubscriptionID      string            `json:"subscriptionId"`
-	Nonce               string            `json:"nonce"`
-	Meters              map[string]int64  `json:"meters"`
+	RequestID      string           `json:"requestId"`
+	SubscriptionID string           `json:"subscriptionId"`
+	Nonce          string           `json:"nonce"`
+	Meters         map[string]int64 `json:"meters"`
+	// SubscriberID is the customer, so analytics can count the usage for
+	// them, RouteID and CompiledPlanID the route and plan it was served on,
+	// and OccurredAt when it was reported, the same on every retry. All are
+	// left out of the usage of a request that names no customer.
+	SubscriberID        string            `json:"subscriberId,omitempty"`
+	RouteID             string            `json:"routeId,omitempty"`
+	CompiledPlanID      string            `json:"compiledPlanId,omitempty"`
+	OccurredAt          string            `json:"occurredAt,omitempty"`
 	UnitsConsumed       map[string]string `json:"unitsConsumed,omitempty"`
 	MeasurementsVersion int               `json:"measurementsVersion,omitempty"`
 	Measurements        []measurement     `json:"measurements,omitempty"`
@@ -533,8 +527,7 @@ type postStreamEvent struct {
 // disconnects is still billed. Each try is bounded by postStreamDeadline and
 // the tries by the client's retry delays.
 func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measurements []measurement, units map[string]string) error {
-	c.pending.begin()
-	defer c.pending.end()
+	defer c.pending.begin()()
 	fail := notDelivered
 	if verified.SignedContext == nil || verified.SignedContext.SubscriptionID == "" {
 		return fail("this request carries no subscription, so usage reported after the response starts cannot be attributed; report before the response starts")
@@ -562,6 +555,13 @@ func (c *Client) deliverPostStream(ctx context.Context, verified *Context, measu
 		Nonce:          newNonce(),
 		Meters:         meters,
 		UnitsConsumed:  units,
+	}
+	// Only the address the gateway signed takes the customer.
+	if verified.ReportURL != "" && verified.SignedContext.SubscriberID != "" {
+		event.SubscriberID = verified.SignedContext.SubscriberID
+		event.RouteID = verified.RouteID
+		event.CompiledPlanID = verified.SignedContext.CompiledPlanID
+		event.OccurredAt = c.now().UTC().Format(instantFormat)
 	}
 	if len(measurements) > 0 {
 		event.MeasurementsVersion = measurementsVersion
@@ -621,7 +621,7 @@ func (c *Client) deliverUsage(ctx context.Context, endpoint, credential string, 
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return fail("gave up before the platform accepted the usage: %w", ctx.Err())
+			return fail("gave up before the platform accepted it: %w", ctx.Err())
 		}
 	}
 }

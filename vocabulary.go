@@ -327,9 +327,8 @@ type productEventErrorCode string
 const (
 	productEventsVersion = 1
 
-	productEventInBandCount = 20
-
-	productEventInBandBytes = 8 * 1024
+	// productEventReportCount is the most events one events report carries.
+	productEventReportCount = 20
 
 	productEventBatchCount = 500
 

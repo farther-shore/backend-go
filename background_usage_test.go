@@ -82,12 +82,13 @@ func backgroundInput(t *testing.T, reportURL string, fields ...map[string]any) B
 		OccurredAt                                      time.Time
 		UnitsConsumed, Dims                             map[string]string
 		Values                                          map[string]int64
+		Properties                                      map[string]any
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		t.Fatal(err)
 	}
 	return BackgroundUsage{
-		Usage:  Usage{Meter: in.Meter, Values: in.Values, Dims: in.Dims, UnitsConsumed: in.UnitsConsumed},
+		Usage:  Usage{Meter: in.Meter, Values: in.Values, Dims: in.Dims, Properties: in.Properties, UnitsConsumed: in.UnitsConsumed},
 		Source: in.Source, SubscriberID: in.SubscriberID, ReportURL: in.ReportURL, EventID: in.EventID, OccurredAt: in.OccurredAt,
 	}
 }

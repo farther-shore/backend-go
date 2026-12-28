@@ -13,7 +13,10 @@ import (
 
 // Request describes one inbound HTTP request to verify. The middleware in
 // this package and the framework adapters fill it in; build one yourself only
-// when integrating a framework that has no adapter.
+// when integrating a framework that has no adapter. The SDK keeps Method,
+// Path and the header values it reads until the request's usage and events
+// are delivered, which can be after the handler has returned: pass copies
+// when the framework reuses its buffers.
 type Request struct {
 	Method string
 	// Path is the request path exactly as it was sent: no host, no query, and

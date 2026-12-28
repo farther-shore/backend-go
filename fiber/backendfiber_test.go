@@ -4,13 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -541,4 +546,263 @@ func TestAnAnswerKeepsTheUsage(t *testing.T) {
 			t.Errorf("status %d, usage on the response = %v; want %d with usage", status, onResponse, want)
 		}
 	}
+}
+
+// An event goes on a call of its own, at once, whatever becomes of the
+// response: nothing is kept for the response to carry.
+func TestATrackedEventGoesOnItsOwnCallThroughFiber(t *testing.T) {
+	platform := backendtest.NewPlatform(t, backendtest.InMemory())
+	var logs bytes.Buffer
+	calls := &eventCalls{next: platform.HTTPClient().Transport}
+	fs := platform.Client(backend.WithHTTPClient(&http.Client{Transport: calls}),
+		backend.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	usage := backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}}
+	// tracked is a handler's work: an event, its usage, and an event more.
+	tracked := func(c fiber.Ctx) {
+		verified := backendfiber.FromContext(c)
+		verified.Track("import.started", nil)
+		if _, err := verified.Report(c.Context(), usage); err != nil {
+			t.Error(err)
+		}
+		verified.Track("import.finished", map[string]any{"rows": 1200})
+	}
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(fs))
+	app.Post("/v1/billed", func(c fiber.Ctx) error {
+		tracked(c)
+		return c.SendStatus(fiber.StatusNoContent)
+	})
+	// The handler has written its answer when it tracks.
+	app.Post("/v1/started", func(c fiber.Ctx) error {
+		verified := backendfiber.FromContext(c)
+		if _, err := verified.Report(c.Context(), usage); err != nil {
+			t.Error(err)
+		}
+		if err := c.SendString("ok"); err != nil {
+			return err
+		}
+		verified.Track("import.started", nil)
+		verified.Track("import.finished", nil)
+		return nil
+	})
+	app.Post("/v1/failed", func(c fiber.Ctx) error {
+		tracked(c)
+		return io.ErrUnexpectedEOF
+	})
+	// Flush does not wait for the response, so a handler can call it: when
+	// it returns, the platform has the event.
+	app.Post("/v1/flushed", func(c fiber.Ctx) error {
+		recorded := len(platform.Tracked())
+		backendfiber.FromContext(c).Track("report.viewed", nil)
+		if err := fs.Flush(c.Context()); err != nil || len(platform.Tracked()) != recorded+1 {
+			t.Errorf("Flush inside the handler returned %v with %d events recorded", err, len(platform.Tracked())-recorded)
+		}
+		return c.SendStatus(fiber.StatusNoContent)
+	})
+	serve := func(path string) http.Header {
+		req, _ := http.NewRequest("POST", "http://example.test"+path, nil)
+		platform.Sign(req, backendtest.Member("org_1", "mem_1"))
+		res, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return res.Header
+	}
+
+	for _, route := range []struct {
+		path   string
+		events int
+		billed bool
+	}{
+		{"/v1/billed", 2, true},
+		{"/v1/started", 2, true},
+		{"/v1/failed", 2, false},
+		{"/v1/flushed", 1, false},
+	} {
+		recorded, sent := len(platform.Tracked()), calls.count.Load()
+		header := serve(route.path)
+		// One Track is one call of its own, whatever became of the response.
+		after := platform.Tracked()
+		if len(after)-recorded != route.events || calls.count.Load()-sent != int64(route.events) {
+			t.Errorf("%s: %d events recorded on %d calls, want %d on as many", route.path, len(after)-recorded, calls.count.Load()-sent, route.events)
+		}
+		for _, event := range after[recorded:] {
+			if event.SubscriberID != "org_1" || event.RequestID == "" {
+				t.Errorf("%s: event does not name its customer and request: %+v", route.path, event)
+			}
+		}
+		// Usage is billed as before, and its header never carries an event.
+		if _, billed := backendtest.HeaderUsage(header); billed != route.billed || strings.Contains(header.Get(wire.HeaderMetering), "events") {
+			t.Errorf("%s: usage on the response = %v, want %v, in the header %q", route.path, billed, route.billed, header.Get(wire.HeaderMetering))
+		}
+	}
+	if logs.Len() != 0 {
+		t.Errorf("logged %q", logs.String())
+	}
+}
+
+// eventCalls counts the calls that carry events to the platform. The platform
+// lists an event once however often it is sent, so only the calls show that
+// none was sent twice.
+type eventCalls struct {
+	next  http.RoundTripper
+	count atomic.Int64
+}
+
+func (c *eventCalls) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"events"`)) {
+			c.count.Add(1)
+		}
+	}
+	return c.next.RoundTrip(r)
+}
+
+// Fiber lends the strings of c.Query and c.Params until the handler returns,
+// then reuses their bytes for the next request on the connection. An event is
+// sent after that, so it must carry the text of its own request.
+func TestAnEventKeepsItsOwnRequestsTextThroughFiber(t *testing.T) {
+	platform := backendtest.NewPlatform(t, backendtest.InMemory())
+	fs := platform.Client()
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(fs))
+	const requests, eventsEach = 100, 20
+	app.Get("/v1/search/:kind", func(c fiber.Ctx) error {
+		verified := backendfiber.FromContext(c)
+		for range eventsEach {
+			verified.Track("search.ran", map[string]any{"q": c.Query("q"), "kind": c.Params("kind")})
+		}
+		return c.SendStatus(fiber.StatusNoContent)
+	})
+	server := serve(t, app)
+	defer server.Close()
+	for i := range requests {
+		// Every request's text has one length, so reused bytes read as another's.
+		text := fmt.Sprintf("%04d", i)
+		req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/search/kind"+text+"?q=query"+text, nil)
+		platform.Sign(req, backendtest.Member("org_1", "mem_1"), backendtest.RequestID("req_"+text))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != fiber.StatusNoContent {
+			t.Fatalf("status %d", res.StatusCode)
+		}
+	}
+	if err := fs.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	events := platform.Tracked()
+	if len(events) != requests*eventsEach {
+		t.Fatalf("%d events recorded, want %d", len(events), requests*eventsEach)
+	}
+	mixed := 0
+	for _, event := range events {
+		text := strings.TrimPrefix(event.RequestID, "req_")
+		if event.Properties["q"] != "query"+text || event.Properties["kind"] != "kind"+text {
+			mixed++
+		}
+	}
+	if mixed != 0 {
+		t.Errorf("%d of %d events carry the text of another request", mixed, len(events))
+	}
+}
+
+// The same holds for a stream meter, which is reported once the stream has
+// been written: after the handler returned.
+func TestStreamUsageKeepsItsOwnRequestsTextThroughFiber(t *testing.T) {
+	platform := backendtest.NewPlatform(t, backendtest.InMemory())
+	reports := &usageBodies{next: platform.HTTPClient().Transport}
+	fs := platform.Client(backend.WithHTTPClient(&http.Client{Transport: reports}))
+	app := fiber.New()
+	app.Use(backendfiber.Middleware(fs))
+	app.Get("/v1/complete", func(c fiber.Ctx) error {
+		meter := backendfiber.FromContext(c).MeterStream()
+		if err := meter.Add(backend.Usage{
+			Meter: "jobs", Values: map[string]int64{"jobs": 1}, Properties: map[string]any{"model": c.Query("model")},
+		}); err != nil {
+			return err
+		}
+		return backendfiber.SendStreamWriter(c, func(w *bufio.Writer) { _, _ = w.WriteString("done") })
+	})
+	server := serve(t, app)
+	defer server.Close()
+	const requests = 1000
+	for i := range requests {
+		text := fmt.Sprintf("%04d", i)
+		req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/complete?model=model"+text, nil)
+		platform.Sign(req, backendtest.Member("org_1", "mem_1"), backendtest.RequestID("req_"+text))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+	}
+	if err := fs.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	sent := reports.all()
+	if len(sent) != requests {
+		t.Fatalf("%d usage reports, want %d", len(sent), requests)
+	}
+	mixed := 0
+	for _, body := range sent {
+		var report struct {
+			RequestID    string `json:"requestId"`
+			Measurements []struct {
+				Properties map[string]string `json:"properties"`
+			} `json:"measurements"`
+		}
+		if err := json.Unmarshal(body, &report); err != nil || len(report.Measurements) != 1 {
+			t.Fatalf("report %s: %v", body, err)
+		}
+		if report.Measurements[0].Properties["model"] != "model"+strings.TrimPrefix(report.RequestID, "req_") {
+			mixed++
+		}
+	}
+	if mixed != 0 {
+		t.Errorf("%d of %d usage reports carry the text of another request", mixed, len(sent))
+	}
+}
+
+// usageBodies keeps the body of each usage report sent to the platform.
+type usageBodies struct {
+	next   http.RoundTripper
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func (u *usageBodies) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"measurements"`)) {
+			u.mu.Lock()
+			u.bodies = append(u.bodies, body)
+			u.mu.Unlock()
+		}
+	}
+	return u.next.RoundTrip(r)
+}
+
+func (u *usageBodies) all() [][]byte {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return slices.Clone(u.bodies)
 }

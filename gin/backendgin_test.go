@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	backend "github.com/farther-shore/backend-go"
@@ -366,4 +367,132 @@ func TestAPanicDropsTheUsageReportedBeforeIt(t *testing.T) {
 	if recorder.Code != http.StatusInternalServerError || onResponse || len(platform.Reports()) != 0 {
 		t.Errorf("status %d, usage on the response = %v, reports afterwards = %d; want 500 and none", recorder.Code, onResponse, len(platform.Reports()))
 	}
+}
+
+// An event goes on a call of its own, at once, whatever becomes of the
+// response: nothing is kept for the response to carry.
+func TestATrackedEventGoesOnItsOwnCallThroughGin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	platform := backendtest.NewPlatform(t, backendtest.InMemory())
+	var logs bytes.Buffer
+	calls := &eventCalls{next: platform.HTTPClient().Transport}
+	fs := platform.Client(backend.WithHTTPClient(&http.Client{Transport: calls}),
+		backend.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	usage := backend.Usage{Meter: "jobs", Values: map[string]int64{"jobs": 1}}
+	// tracked is a handler's work: an event, its usage, and an event more.
+	tracked := func(c *gin.Context) {
+		verified := backendgin.FromContext(c)
+		verified.Track("import.started", nil)
+		if _, err := verified.Report(c.Request.Context(), usage); err != nil {
+			t.Error(err)
+		}
+		verified.Track("import.finished", map[string]any{"rows": 1200})
+	}
+	hangUp := func() {}
+	router := gin.New()
+	router.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { c.AbortWithStatus(http.StatusInternalServerError) }))
+	router.Use(backendgin.Middleware(fs))
+	router.POST("/v1/billed", func(c *gin.Context) {
+		tracked(c)
+		c.Status(http.StatusNoContent)
+	})
+	router.POST("/v1/started", func(c *gin.Context) {
+		verified := backendgin.FromContext(c)
+		if _, err := verified.Report(c.Request.Context(), usage); err != nil {
+			t.Error(err)
+		}
+		c.String(http.StatusOK, "ok")
+		verified.Track("import.started", nil)
+		verified.Track("import.finished", nil)
+	})
+	router.POST("/v1/failed", func(c *gin.Context) {
+		tracked(c)
+		panic("boom")
+	})
+	// The caller hangs up before the handler answers.
+	router.POST("/v1/gone", func(c *gin.Context) {
+		hangUp()
+		if c.Request.Context().Err() == nil {
+			t.Error("the request's context is still live")
+		}
+		tracked(c)
+		c.Status(http.StatusNoContent)
+	})
+	// Flush does not wait for the response, so a handler can call it: when
+	// it returns, the platform has the event.
+	router.POST("/v1/flushed", func(c *gin.Context) {
+		recorded := len(platform.Tracked())
+		backendgin.FromContext(c).Track("report.viewed", nil)
+		if err := fs.Flush(c.Request.Context()); err != nil || len(platform.Tracked()) != recorded+1 {
+			t.Errorf("Flush inside the handler returned %v with %d events recorded", err, len(platform.Tracked())-recorded)
+		}
+		c.Status(http.StatusNoContent)
+	})
+	serve := func(path string) http.Header {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hangUp = cancel
+		req := httptest.NewRequest("POST", path, nil).WithContext(ctx)
+		platform.Sign(req, backendtest.Member("org_1", "mem_1"))
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		if err := fs.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return recorder.Header()
+	}
+
+	for _, route := range []struct {
+		path   string
+		events int
+		billed bool
+	}{
+		{"/v1/billed", 2, true},
+		{"/v1/started", 2, true},
+		{"/v1/failed", 2, false},
+		{"/v1/gone", 2, true},
+		{"/v1/flushed", 1, false},
+	} {
+		recorded, sent := len(platform.Tracked()), calls.count.Load()
+		header := serve(route.path)
+		// One Track is one call of its own, whatever became of the response.
+		after := platform.Tracked()
+		if len(after)-recorded != route.events || calls.count.Load()-sent != int64(route.events) {
+			t.Errorf("%s: %d events recorded on %d calls, want %d on as many", route.path, len(after)-recorded, calls.count.Load()-sent, route.events)
+		}
+		for _, event := range after[recorded:] {
+			if event.SubscriberID != "org_1" || event.RequestID == "" {
+				t.Errorf("%s: event does not name its customer and request: %+v", route.path, event)
+			}
+		}
+		// Usage is billed as before, and its header never carries an event.
+		if _, billed := backendtest.HeaderUsage(header); billed != route.billed || strings.Contains(header.Get(wire.HeaderMetering), "events") {
+			t.Errorf("%s: usage on the response = %v, want %v, in the header %q", route.path, billed, route.billed, header.Get(wire.HeaderMetering))
+		}
+	}
+	if logs.Len() != 0 {
+		t.Errorf("logged %q", logs.String())
+	}
+}
+
+// eventCalls counts the calls that carry events to the platform. The platform
+// lists an event once however often it is sent, so only the calls show that
+// none was sent twice.
+type eventCalls struct {
+	next  http.RoundTripper
+	count atomic.Int64
+}
+
+func (c *eventCalls) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"events"`)) {
+			c.count.Add(1)
+		}
+	}
+	return c.next.RoundTrip(r)
 }

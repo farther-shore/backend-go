@@ -32,6 +32,14 @@ type Usage struct {
 	// Dims select the catalog entry the values were produced under, such as
 	// {"model": "fast"}. Every measurement on one request shares one set.
 	Dims map[string]string
+	// Properties describe the measurement for analytics only, such as
+	// {"region": "eu", "cached": true}. They need no declaration and never
+	// change what a call costs. A value is a bool or up to 64 bytes of text
+	// on one line, a name is lowercase letters, digits and "_", and a
+	// measurement carries up to 3. One that does not fit is left out with a
+	// logged warning, and the usage is still reported. They need a Meter and
+	// Values: without a measurement they are left out in the same way.
+	Properties map[string]any
 	// UnitsConsumed is what the request consumed of the business's usage
 	// unit, keyed by unit, as exact decimal strings such as {"credits": "7.5"}.
 	UnitsConsumed map[string]string
@@ -68,11 +76,15 @@ const (
 	maxUnitsEntries     = 16
 	unitsScale          = 9
 	maxSafeInteger      = 1<<53 - 1
+	maxProperties       = 3
+	maxEventProperties  = 8
+	maxPropertyBytes    = 64
 )
 
 var (
 	keyPattern       = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	dimValuePattern  = regexp.MustCompile(`^[\w.:-]{1,128}$`)
+	propertyPattern  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	unitKeyPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	unitValuePattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})(?:\.([0-9]{1,9}))?$`)
 	// reservedUnitKeys are names every JSON object carries in JavaScript; the
@@ -89,6 +101,35 @@ type measurement struct {
 	Meter  string            `json:"meter"`
 	Values map[string]int64  `json:"values"`
 	Dims   map[string]string `json:"dims,omitempty"`
+	// Analytics only, and never a reason to refuse a report.
+	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// withProperties adds the properties analytics can store, taken in name order,
+// and warns about the others.
+func (m measurement) withProperties(given map[string]any, onWarn func(string)) measurement {
+	kept, dropped := keepStorable(given, maxProperties, storedText)
+	for name, value := range kept {
+		if m.Properties == nil {
+			m.Properties = map[string]any{}
+		}
+		m.Properties[name] = value
+	}
+	if len(dropped) > 0 {
+		safeWarn(onWarn, fmt.Sprintf("a usage report left out what analytics cannot store: properties %s. "+
+			"A measurement carries up to %d; a name is lowercase letters, digits and \"_\", "+
+			"a value is a boolean or up to %d bytes of text on one line. The usage was reported.",
+			quotedNames(dropped), maxProperties, maxPropertyBytes))
+	}
+	return m
+}
+
+// warnUnsentProperties warns when usage with no measurement carries
+// properties: they have nowhere to go.
+func (u Usage) warnUnsentProperties(onWarn func(string)) {
+	if len(u.Properties) > 0 {
+		safeWarn(onWarn, warningPropertiesUnsent)
+	}
 }
 
 func (u Usage) unitsOnly() bool {
@@ -123,9 +164,17 @@ func validateMeasurement(u Usage) (measurement, error) {
 				"Dims[%q] must be a 1-128 character selector value", dimension)
 		}
 	}
-	m := measurement{Meter: u.Meter, Values: maps.Clone(u.Values)}
+	// A measurement can be sent after the handler has returned, and some
+	// frameworks lend strings that are only good until then: it keeps copies.
+	m := measurement{Meter: strings.Clone(u.Meter), Values: make(map[string]int64, len(u.Values))}
+	for measure, value := range u.Values {
+		m.Values[strings.Clone(measure)] = value
+	}
 	if len(u.Dims) > 0 {
-		m.Dims = maps.Clone(u.Dims)
+		m.Dims = make(map[string]string, len(u.Dims))
+		for dimension, value := range u.Dims {
+			m.Dims[strings.Clone(dimension)] = strings.Clone(value)
+		}
 	}
 	return m, nil
 }
@@ -181,7 +230,8 @@ func sumUnits(all ...map[string]string) (map[string]string, error) {
 		if !unitValuePattern.MatchString(text) {
 			return nil, usageError(ErrorCodeInvalidUnitsConsumed, "UnitsConsumed[%q] total exceeds 9 whole digits", key)
 		}
-		out[key] = text
+		// A copy of the key, as a measurement keeps of its names.
+		out[strings.Clone(key)] = text
 	}
 	return out, nil
 }
@@ -203,8 +253,6 @@ func meterTotals(measurements []measurement) map[string]int64 {
 type headerPayload struct {
 	CostsVersion        int               `json:"costsVersion,omitempty"`
 	Costs               []productCost     `json:"costs,omitempty"`
-	EventsVersion       int               `json:"eventsVersion,omitempty"`
-	Events              []productEvent    `json:"events,omitempty"`
 	Method              string            `json:"method"`
 	Path                string            `json:"path"`
 	RawDimsUnits        map[string]int64  `json:"rawDimsUnits,omitempty"`
@@ -230,7 +278,6 @@ type reporter struct {
 	costs        []productCost
 	costFactory  eventFactory
 	onWarn       func(string)
-	events       []productEvent
 	eventFactory eventFactory
 	secretKey    string
 	method       string
@@ -238,7 +285,9 @@ type reporter struct {
 	response     ResponseHeaders
 	// deliver sends usage after the response has started.
 	deliver func(ctx context.Context, measurements []measurement, units map[string]string) error
-	spawn   func(func() func())
+	// postEvents sends a tracked event on its own call.
+	postEvents func(ctx context.Context, events []productEvent) error
+	spawn      func(func() func())
 
 	mu           sync.Mutex
 	stamped      []measurement
@@ -259,27 +308,21 @@ type reporter struct {
 // closeResponse ends the response-header lane.
 func (r *reporter) closeResponse() {
 	r.mu.Lock()
-	eventsUnsent := false
 	costsUnsent := false
 	if !r.hasStampedUsage() {
-		eventsUnsent = len(r.events) > 0
 		costsUnsent = len(r.costs) > 0
-		r.events = nil
 		r.costs = nil
 	}
 	r.transition("finish")
 	r.response = nil
 	r.mu.Unlock()
-	if eventsUnsent {
-		safeWarn(r.onWarn, warningEventsUnsent)
-	}
 	if costsUnsent {
 		safeWarn(r.onWarn, productCostsUnsentWarning)
 	}
 }
 
 // discardStamped takes back the usage attached to a response that will not
-// be the handler's answer, with the product events and costs that rode it.
+// be the handler's answer, with the product costs that rode it.
 func (r *reporter) discardStamped() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -287,7 +330,7 @@ func (r *reporter) discardStamped() {
 		remover.Unset(wire.HeaderMetering, wire.HeaderMeteringSignature, wire.HeaderMeteringToken)
 	}
 	r.stamped, r.stampedUnits = nil, nil
-	r.events, r.costs = nil, nil
+	r.costs = nil
 	if r.phase == phaseStamped {
 		r.phase = phaseOpen
 	}
@@ -317,6 +360,7 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 			unitMaps = append(unitMaps, entry.UnitsConsumed)
 		}
 		if entry.unitsOnly() {
+			entry.warnUnsentProperties(r.onWarn)
 			continue
 		}
 		m, err := validateMeasurement(entry)
@@ -327,7 +371,7 @@ func (r *reporter) report(ctx context.Context, usage []Usage) (ReportResult, err
 			return ReportResult{}, usageError(ErrorCodeInvalidMeterValue,
 				"one report carries one set of Dims: report each set on its own request")
 		}
-		measurements = append(measurements, m)
+		measurements = append(measurements, m.withProperties(entry.Properties, r.onWarn))
 	}
 	if err := checkMeasurementCount(len(measurements)); err != nil {
 		return ReportResult{}, err
@@ -474,10 +518,6 @@ func (r *reporter) stamp(measurements []measurement, units map[string]string) (b
 		return false, err
 	}
 	payload := headerPayload{Method: strings.ToUpper(r.method), Path: r.path, UnitsConsumed: allUnits}
-	if len(r.events) > 0 {
-		payload.EventsVersion = productEventsVersion
-		payload.Events = r.events
-	}
 	if len(r.costs) > 0 {
 		payload.CostsVersion = productCostsVersion
 		payload.Costs = r.costs

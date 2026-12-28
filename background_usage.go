@@ -76,7 +76,7 @@ const instantFormat = "2006-01-02T15:04:05.000Z"
 // fix its cause first. Cancelling ctx ends the tries. It needs no startup call,
 // so a worker that serves no requests can report too.
 func (c *Client) ReportBackgroundUsage(ctx context.Context, usage BackgroundUsage) (BackgroundUsageResult, error) {
-	event, err := usage.event()
+	event, err := usage.event(func(message string) { c.logger.Warn(message) })
 	if err != nil {
 		return BackgroundUsageResult{}, err
 	}
@@ -84,8 +84,7 @@ func (c *Client) ReportBackgroundUsage(ctx context.Context, usage BackgroundUsag
 	if err != nil {
 		return BackgroundUsageResult{}, notDelivered("%w", err)
 	}
-	c.pending.begin()
-	defer c.pending.end()
+	defer c.pending.begin()()
 	var result BackgroundUsageResult
 	err = c.deliverUsage(ctx, usage.ReportURL, c.secretKey, body, func(answer []byte) (err error) {
 		result, err = readBackgroundUsageResult(answer)
@@ -109,7 +108,7 @@ func readBackgroundUsageResult(answer []byte) (BackgroundUsageResult, error) {
 	return reply.BackgroundUsageResult, nil
 }
 
-func (u BackgroundUsage) event() (backgroundUsageEvent, error) {
+func (u BackgroundUsage) event(onWarn func(string)) (backgroundUsageEvent, error) {
 	for _, field := range []struct{ name, value string }{
 		{"Source", u.Source}, {"SubscriberID", u.SubscriberID}, {"EventID", u.EventID},
 	} {
@@ -137,7 +136,9 @@ func (u BackgroundUsage) event() (backgroundUsageEvent, error) {
 		}
 		event.UnitsConsumed = u.UnitsConsumed
 	}
-	if !u.unitsOnly() {
+	if u.unitsOnly() {
+		u.warnUnsentProperties(onWarn)
+	} else {
 		measured, err := validateMeasurement(u.Usage)
 		if err != nil {
 			return backgroundUsageEvent{}, err
@@ -145,6 +146,7 @@ func (u BackgroundUsage) event() (backgroundUsageEvent, error) {
 		if err := checkBackgroundLimits(measured); err != nil {
 			return backgroundUsageEvent{}, err
 		}
+		measured = measured.withProperties(u.Properties, onWarn)
 		event.Measurement = &measured
 	}
 	return event, nil
@@ -172,18 +174,24 @@ func checkBackgroundLimits(m measurement) error {
 
 // checkReportURL refuses an address the secret key would reach in the clear.
 func checkReportURL(address string) error {
-	parsed, err := url.Parse(address)
-	if err == nil && parsed.Host != "" {
-		scheme := parsed.Scheme + "://"
-		if scheme == wire.SchemeHTTPS {
-			return nil
-		}
-		host := parsed.Hostname()
-		if scheme == wire.SchemeHTTP && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
-			return nil
-		}
+	if secureAddress(address) {
+		return nil
 	}
 	return usageError(ErrorCodeInvalidBackgroundUsage, "ReportURL must be an https address")
+}
+
+// secureAddress reports whether address is https, or http on this machine.
+func secureAddress(address string) bool {
+	parsed, err := url.Parse(address)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	scheme := parsed.Scheme + "://"
+	if scheme == wire.SchemeHTTPS {
+		return true
+	}
+	host := parsed.Hostname()
+	return scheme == wire.SchemeHTTP && (host == "localhost" || host == "127.0.0.1" || host == "::1")
 }
 
 // notDelivered builds the error of usage that could not be recorded with a

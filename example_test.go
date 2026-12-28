@@ -249,6 +249,75 @@ func ExampleClient_ReportBackgroundUsage() {
 	_, _ = start, report
 }
 
+// Tracking inside a request: the event is recorded for the caller's customer.
+// The SDK sends it in the background, and the response never waits for it.
+func ExampleContext_Track() {
+	export := func(fsc *backend.Context, w http.ResponseWriter, _ *http.Request) error {
+		fsc.Track("report.exported", map[string]any{"format": "pdf", "pages": 12})
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
+	_ = export
+}
+
+// A step that can run twice names the event: the same name and key for the
+// same customer records it once. It passes the time it happened too, so a
+// retry on a later day is not counted again on that day.
+func ExampleWithDedupeKey() {
+	finish := func(fsc *backend.Context, exportID string, finishedAt time.Time) {
+		fsc.Track("export.finished", map[string]any{"rows": 1200},
+			backend.WithEventTime(finishedAt), backend.WithDedupeKey(exportID))
+	}
+	_ = finish
+}
+
+type exportJob struct {
+	ID, SubscriberID, ReportURL string
+	FinishedAt                  time.Time
+}
+
+// Tracking with no request: a job keeps the customer and the report address
+// of the request that started it.
+func ExampleClient_Track() {
+	start := func(fsc *backend.Context, job *exportJob) {
+		job.SubscriberID = fsc.SignedContext.SubscriberID
+		job.ReportURL = fsc.ReportURL
+	}
+	finish := func(ctx context.Context, client *backend.Client, job *exportJob) {
+		client.Track(ctx, backend.AnalyticsEvent{
+			SubscriberID: job.SubscriberID,
+			ReportURL:    job.ReportURL,
+			Name:         "export.finished",
+			Properties:   map[string]any{"format": "csv", "rows": 1200},
+			At:           job.FinishedAt,
+			DedupeKey:    job.ID, // a retried job records the event once
+		})
+	}
+	_, _ = start, finish
+}
+
+// On a host that freezes your code once it has answered, defer a flush as the
+// handler's first step, so a handler that fails still delivers what it
+// tracked: Flush waits for the events and usage being sent when it is called,
+// and not for the response itself.
+func ExampleClient_Flush() {
+	export := func(fs *backend.Client) backend.HandlerFunc {
+		return func(fsc *backend.Context, w http.ResponseWriter, r *http.Request) error {
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				defer cancel()
+				if err := fs.Flush(ctx); err != nil {
+					log.Printf("usage or events still being delivered: %v", err)
+				}
+			}()
+			fsc.Track("report.exported", map[string]any{"format": "pdf"})
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+	}
+	_ = export
+}
+
 func ExampleVerifyWebhook() {
 	verify := func(secretKey string, r *http.Request, body []byte) error {
 		verified, err := backend.VerifyWebhook(secretKey, backend.WebhookRequest{

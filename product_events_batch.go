@@ -128,7 +128,7 @@ func signProductEventsBody(body, secret string) (signedProductEventsBatch, error
 	if secret == "" {
 		return signedProductEventsBatch{}, eventError(productEventErrorCodeInvalidBatch, "Supply a nonempty signing secret in code.")
 	}
-	if err := validateEventsEnvelope([]byte(body), true); err != nil {
+	if err := validateEventsBatch([]byte(body)); err != nil {
 		return signedProductEventsBatch{}, err
 	}
 	keyID, key := usageSigningKey(secret)
@@ -141,54 +141,78 @@ func signProductEventsBody(body, secret string) (signedProductEventsBatch, error
 	return signedProductEventsBatch{Body: body, Headers: headers, Path: wire.ProductEventsPath, Method: wire.ProductEventsMethod}, nil
 }
 
-func validateEventsEnvelope(body []byte, batch bool) error {
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
-		return eventError(productEventErrorCodeInvalidBatch, "Use a versioned events object.")
+// validateEventsBatch checks the body of a signed batch.
+func validateEventsBatch(body []byte) error {
+	envelope, err := eventsEnvelope(body)
+	if err != nil {
+		return err
 	}
 	for k := range envelope {
 		switch k {
-		case "eventsVersion", "events":
-		case productCostFieldVersion, productCostFieldCosts:
-			if batch {
-				continue
-			}
-			return eventError(productEventErrorCodeInvalidBatch, "Costs are not event envelope fields.")
-		case "issuedAt":
-			if batch {
-				continue
-			}
-			fallthrough
+		case "eventsVersion", "events", "issuedAt", productCostFieldVersion, productCostFieldCosts:
 		default:
 			return eventError(productEventErrorCodeInvalidBatch, "Use only documented envelope fields.")
 		}
 	}
-	if batch {
-		if err := validateCostsInEnvelope(envelope, true); err != nil {
-			return err
-		}
+	if err := validateCostsInEnvelope(envelope, true); err != nil {
+		return err
 	}
-	versionError := eventError(productEventErrorCodeInvalidBatch, "Use eventsVersion 1.")
-	version, err := decodeAnalyticsInteger(envelope["eventsVersion"], versionError, versionError)
+	events, err := versionedEvents(envelope)
+	if err != nil {
+		return err
+	}
+	badTime := eventError(productEventErrorCodeInvalidEventTime, "Supply issuedAt in epoch milliseconds.")
+	issued, err := decodeAnalyticsInteger(envelope["issuedAt"], badTime, badTime)
+	if err != nil {
+		return badTime
+	}
+	if err := validEventTime(issued); err != nil {
+		return err
+	}
+	if err := validateEvents(events, productEventBatchCount, true); err != nil {
+		return err
+	}
+	// Measure the parsed JSON value, using the contract serialization.
+	var value any
+	if err := json.Unmarshal(body, &value); err != nil {
+		return err
+	}
+	compact, err := eventJSON(value)
+	if err != nil {
+		return err
+	}
+	if len(compact) > productEventBatchBytes {
+		return eventError(productEventErrorCodeEventsTooLarge, "Remove or shorten events, or split the batch to fit its byte budget.")
+	}
+	return nil
+}
+
+// eventsEnvelope reads the object that holds events.
+func eventsEnvelope(body []byte) (map[string]json.RawMessage, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
+		return nil, eventError(productEventErrorCodeInvalidBatch, "Use a versioned events object.")
+	}
+	return envelope, nil
+}
+
+// versionedEvents returns an envelope's events once its version is the one
+// this SDK writes.
+func versionedEvents(envelope map[string]json.RawMessage) ([]json.RawMessage, error) {
+	badVersion := eventError(productEventErrorCodeInvalidBatch, "Use eventsVersion 1.")
+	version, err := decodeAnalyticsInteger(envelope["eventsVersion"], badVersion, badVersion)
 	if err != nil || version != productEventsVersion {
-		return eventError(productEventErrorCodeInvalidBatch, "Use eventsVersion 1.")
+		return nil, badVersion
 	}
 	var events []json.RawMessage
 	if err := json.Unmarshal(envelope["events"], &events); err != nil || events == nil {
-		return eventError(productEventErrorCodeInvalidBatch, "Supply an events array.")
+		return nil, eventError(productEventErrorCodeInvalidBatch, "Supply an events array.")
 	}
-	count, limit := productEventInBandCount, productEventInBandBytes
-	if batch {
-		count, limit = productEventBatchCount, productEventBatchBytes
-		badTime := eventError(productEventErrorCodeInvalidEventTime, "Supply issuedAt in epoch milliseconds.")
-		issued, err := decodeAnalyticsInteger(envelope["issuedAt"], badTime, badTime)
-		if err != nil {
-			return eventError(productEventErrorCodeInvalidEventTime, "Supply issuedAt in epoch milliseconds.")
-		}
-		if err := validEventTime(issued); err != nil {
-			return err
-		}
-	}
+	return events, nil
+}
+
+// validateEvents checks up to count events, each under the per-event rules.
+func validateEvents(events []json.RawMessage, count int, batch bool) error {
 	if len(events) > count {
 		return eventError(productEventErrorCodeTooManyEvents, "Split events into smaller batches.")
 	}
@@ -196,22 +220,6 @@ func validateEventsEnvelope(body []byte, batch bool) error {
 		if _, err := decodeEvent(raw, batch); err != nil {
 			return err
 		}
-	}
-	// Measure the parsed JSON value, using the contract serialization.
-	target := envelope["events"]
-	if batch {
-		target = body
-	}
-	var value any
-	if err := json.Unmarshal(target, &value); err != nil {
-		return err
-	}
-	compact, err := eventJSON(value)
-	if err != nil {
-		return err
-	}
-	if len(compact) > limit {
-		return eventError(productEventErrorCodeEventsTooLarge, "Remove or shorten events, or split the batch to fit its byte budget.")
 	}
 	return nil
 }

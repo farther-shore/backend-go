@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"io/fs"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -14,8 +15,16 @@ import (
 
 // Inspect the installed packages, excluding test-only aliases and fixtures.
 // go/doc retains exported methods and promoted methods on exported types.
-func TestPublicAPIOmitsProductAnalytics(t *testing.T) {
-	product := regexp.MustCompile(`ProductEvent|ProductCost|ProductAnalytics|Track|^Cost|^Props$|^RecordProduct|^CheckProduct`)
+//
+// Tracking an event is delivered: Track and the names in tracking are public,
+// and nothing else that says "Track" is. Costs and signed event batches are
+// not delivered, so none of their names is exported.
+func TestPublicAPIOffersTrackAndOmitsOtherProductAnalytics(t *testing.T) {
+	product := regexp.MustCompile(`ProductEvent|ProductCost|ProductAnalytics|^Cost|^Props$|^RecordProduct|^CheckProduct`)
+	tracking := map[string][]string{
+		".":           {"AnalyticsEvent", "Track", "TrackOption", "WithDedupeKey", "WithEventTime"},
+		"backendtest": {"Tracked", "TrackedEvent"},
+	}
 	for _, directory := range []string{".", "backendtest"} {
 		t.Run(directory, func(t *testing.T) {
 			packages, err := parser.ParseDir(token.NewFileSet(), directory, func(info fs.FileInfo) bool {
@@ -67,6 +76,14 @@ func TestPublicAPIOmitsProductAnalytics(t *testing.T) {
 				for _, identifier := range identifiers {
 					if product.MatchString(identifier) {
 						t.Errorf("undelivered product API is exported: %s", identifier)
+					}
+					if strings.Contains(identifier, "Track") && !slices.Contains(tracking[directory], identifier) {
+						t.Errorf("%s is exported and is not a name of the tracking API: add it to this test deliberately", identifier)
+					}
+				}
+				for _, name := range tracking[directory] {
+					if !slices.Contains(identifiers, name) {
+						t.Errorf("the tracking API does not export %s", name)
 					}
 				}
 			}

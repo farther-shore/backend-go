@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +22,20 @@ import (
 type legacyTransport func(*http.Request) (*http.Response, error)
 
 func (f legacyTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
+
+// legacyReports are the bodies the SDK sent to the request's report address.
+type legacyReports struct {
+	mu     sync.Mutex
+	bodies []string
+}
+
+func (r *legacyReports) sent() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.bodies...)
+}
+
+func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer, *legacyReports) {
 	t.Helper()
 	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
@@ -29,9 +43,22 @@ func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 		return wire.EncodePublicKey(private.Public().(ed25519.PublicKey))
 	}
 	logs := new(bytes.Buffer)
+	reports := new(legacyReports)
 	transport := legacyTransport(func(r *http.Request) (*http.Response, error) {
 		var body any
 		switch r.URL.Path {
+		case "/_fs/usage/reports":
+			sent, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			if r.Header.Get(wire.HeaderMeteringSignature) != wire.HMAC(sent, "fsrt_test_legacy") {
+				t.Errorf("report is not signed with the secret key: %s", sent)
+			}
+			reports.mu.Lock()
+			reports.bodies = append(reports.bodies, string(sent))
+			reports.mu.Unlock()
+			return &http.Response{StatusCode: http.StatusAccepted, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"accepted":true}`)), Request: r}, nil
 		case wire.BootstrapPath:
 			body = map[string]any{
 				"business": map[string]string{"id": "biz_test", "slug": "test"}, "backend": map[string]string{"id": "be_test", "slug": "backend", "name": "Backend"}, "backendIds": []string{"be_test"},
@@ -71,7 +98,7 @@ func legacyFixture(t *testing.T) (*Client, *http.Request, *bytes.Buffer) {
 	for name, value := range map[string]string{wire.HeaderSignature: wire.SignText(key, canonical), wire.HeaderCertificate: certificate, wire.HeaderKeyIDs: signed.KeyIDs[0], wire.HeaderEnvironmentEpoch: "1", wire.HeaderReportURL: signed.ReportURL, wire.HeaderRequestID: "req_legacy", wire.HeaderTimestamp: strconv.FormatInt(now, 10), wire.HeaderBusinessID: "biz_test", wire.HeaderBackendID: "be_test", wire.HeaderRouteID: "route_test", wire.HeaderPolicyVersion: "pv_1", wire.HeaderBodyHash: wire.EmptyBodySHA256, wire.HeaderContext: contextHeader, wire.HeaderEnvironmentID: ""} {
 		req.Header.Set(name, value)
 	}
-	return client, req, logs
+	return client, req, logs, reports
 }
 func recordLegacyAnalytics(t *testing.T, c *Context) {
 	t.Helper()
@@ -79,28 +106,50 @@ func recordLegacyAnalytics(t *testing.T, c *Context) {
 		t.Fatal("request did not verify with the unknown claims")
 	}
 	for range 2 {
-		if err := c.track("report.exported", nil); err != nil {
-			t.Fatal(err)
-		}
+		c.Track("report.exported", nil)
 		q := map[string]float64{"tokens": 1}
 		if err := c.cost("ai", costOptions{Quantities: &q}); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
-func assertLegacyAnalyticsDropped(t *testing.T, header http.Header, logs *bytes.Buffer, c *Context) {
+
+// A response that reported no usage carries no analytics: each event went on
+// a call of its own, and the costs are dropped with one warning.
+func assertLegacyAnalyticsSentAlone(t *testing.T, client *Client, header http.Header, logs *bytes.Buffer, reports *legacyReports, c *Context) {
 	t.Helper()
 	// The response was already finished by the adapter (or explicitly by core).
-	// Finishing again proves that warnings and drops are idempotent.
+	// Finishing again proves that sends, warnings and drops are idempotent.
 	c.Finish()
+	if err := client.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{wire.HeaderMetering, wire.HeaderMeteringToken} {
 		if _, present := header[http.CanonicalHeaderKey(name)]; present {
 			t.Errorf("analytics exposed %s: %q", name, header.Get(name))
 		}
 	}
-	for _, kind := range []string{"analytics events were not sent", "analytics costs were not sent"} {
-		if got := strings.Count(logs.String(), kind); got != 1 {
-			t.Errorf("%s warnings=%d; logs=%s", kind, got, logs.String())
+	sent := reports.sent()
+	if len(sent) != 2 {
+		t.Fatalf("sent %d reports, want each of the two events on its own call: %q", len(sent), sent)
+	}
+	for _, body := range sent {
+		var report struct {
+			EventsVersion           int
+			SubscriberID, RequestID string
+			Events                  []productEvent
+		}
+		if err := json.Unmarshal([]byte(body), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.EventsVersion != productEventsVersion || report.SubscriberID != "org_test" || report.RequestID != "req_legacy" ||
+			len(report.Events) != 1 || report.Events[0].Name != "report.exported" {
+			t.Errorf("report = %s", body)
+		}
+	}
+	for kind, want := range map[string]int{"was not recorded": 0, "analytics costs were not sent": 1} {
+		if got := strings.Count(logs.String(), kind); got != want {
+			t.Errorf("%s warnings=%d, want %d; logs=%s", kind, got, want, logs.String())
 		}
 	}
 }
@@ -115,7 +164,7 @@ func (r legacyResponse) Set(h map[string]string) bool {
 	return true
 }
 func TestLegacyCapabilitiesAnalyticsOnlyCore(t *testing.T) {
-	client, req, logs := legacyFixture(t)
+	client, req, logs, reports := legacyFixture(t)
 	header := make(http.Header)
 	verified, err := client.VerifyRequest(req.Context(), Request{Method: req.Method, Path: req.URL.Path, Header: func(n string) (string, bool) {
 		v, ok := req.Header[http.CanonicalHeaderKey(n)]
@@ -129,10 +178,10 @@ func TestLegacyCapabilitiesAnalyticsOnlyCore(t *testing.T) {
 	}
 	recordLegacyAnalytics(t, verified)
 	verified.Finish()
-	assertLegacyAnalyticsDropped(t, header, logs, verified)
+	assertLegacyAnalyticsSentAlone(t, client, header, logs, reports, verified)
 }
 func TestLegacyCapabilitiesAnalyticsOnlyHTTP(t *testing.T) {
-	client, req, logs := legacyFixture(t)
+	client, req, logs, reports := legacyFixture(t)
 	var verified *Context
 	handler := client.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		verified = FromContext(r.Context())
@@ -144,5 +193,5 @@ func TestLegacyCapabilitiesAnalyticsOnlyHTTP(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 	}
-	assertLegacyAnalyticsDropped(t, rec.Header(), logs, verified)
+	assertLegacyAnalyticsSentAlone(t, client, rec.Header(), logs, reports, verified)
 }
