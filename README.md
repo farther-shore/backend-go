@@ -39,7 +39,7 @@ It is not a client for the Farther Shore management API.
 
 - **Core module:** Go 1.24 or later. CI tests it on Go 1.24 and on the newest
   Go release.
-- **Gin adapter:** Go 1.26 or later, with Gin 1.12 or later.
+- **Gin adapter:** Go 1.26 or later, with Gin 1.13 or later.
 - **Fiber adapter:** Go 1.26 or later, with Fiber v3.
 
 Any router built on `net/http` works with the core module alone, including the

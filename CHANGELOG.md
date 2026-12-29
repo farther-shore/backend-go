@@ -6,6 +6,13 @@ break the API, and every break is listed here.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+- The `gin` and `fiber` modules require `golang.org/x/net` v0.64.0, which fixes
+  two ways a request could use excessive CPU (GO-2026-7051, GO-2026-7052).
+- The `gin` module requires Gin 1.13. Gin's own release notes list what changes
+  for your router, such as `Any` now also matching the `QUERY` method.
+
 ## [0.6.0] - 2026-12-28
 
 - `Usage.Properties` takes up to three values that describe a measurement for
